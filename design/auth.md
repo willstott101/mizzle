@@ -32,12 +32,14 @@ Two rules govern every interface in this document:
    or via a `Comparison` handle whose accessors are explicit and bounded.
    The forge never has to call `git rev-list` itself or open the object
    graph behind mizzle's back.
-2. **No ref moves until auth passes.** Pack data is staged to a temp
-   file and only handed to the backend after preliminary auth.  It is
-   ingested before `authorize_push` (so the `Comparison` handle can walk
-   it) and rolled back if auth rejects the push: the filesystem backends
-   unlink the pack, while the SQL and KV backends leave the objects as
-   unreferenced orphans.
+2. **Nothing a push sends is live until auth passes.** No pack data is
+   read before preliminary auth.  After it, the pack goes into a
+   backend-defined quarantine that the `Comparison` handle can read but
+   fetches cannot, and that no ref points at.  The quarantine is promoted
+   together with the ref updates if `authorize_push` accepts, and
+   discarded if it rejects (see
+   [architecture.md § Push receive flow](architecture.md#push-receive-flow)
+   for what each backend does).
 
 Mizzle does not legislate *when* the forge spends its latency budget — see
 [§ Strategies](#strategies) for the common shapes.
@@ -131,21 +133,23 @@ from the lazy `Comparison` accessors only on the refs it cares about.
                                   the cert nonce statelessly)
 2. authorize_preliminary          refnames + PushKind only;
                                   returns PushContext
-3. stage_pack                     stream to a temp file
-4. ingest_pack                    write into the backend's object store
-                                  (no ref points at it yet)
-5. inspect_ingested               extract commit/tag metadata + signatures
-6. authorize_push                 forge gets a Comparison handle and the
+3. quarantine_pack                stream the pack (capped at
+                                  max_pack_bytes) into the backend's
+                                  quarantine; no ref points at it
+4. inspect_quarantine             extract commit/tag metadata + signatures
+5. authorize_push                 forge gets a Comparison handle (reading
+                                  through the quarantine view) and the
                                   PushContext from step 2; signature
                                   verification, reachability walks, and
                                   ref-diffs are computed lazily on access
-7. update_refs                    on Ok; otherwise rollback_ingest
-8. post_receive                   CI triggers, audit log
+6. promote                        on Ok: objects + all ref updates in one
+                                  CAS step; otherwise discard
+7. post_receive                   CI triggers, audit log
 ```
 
 The forge's own pipeline (TLS termination, identity resolution,
 rate-limiting, request routing) runs at step 0; mizzle takes over at
-step 1. Step 6's lazy computations all dispatch to the configured
+step 1. Step 5's lazy computations all dispatch to the configured
 storage backend.
 
 ## The `Comparison` handle
@@ -163,8 +167,8 @@ state:
 | `verify(commit)`               | `&VerificationStatus` for a commit signature; runs crypto on first access, batches `verification_keys`.  | One verifier dispatch; key resolution batched per push.           |
 | `verify_tag(tag)`              | Same, for annotated tag signatures.                                                                      | Same.                                                             |
 | `read_blob(oid, cap)`          | Blob bytes for content-inspection policies (e.g. `.gitmodules`, secret-scanning).                        | O(blob size); `None` if not in the staged pack or above the cap.  |
-| `pack_metadata()`              | Object identities and sizes from pack inspection.                                                        | Already populated by step 5.                                      |
-| `tags()`                       | Annotated tags introduced by this push.                                                                  | Populated by step 5.                                              |
+| `pack_metadata()`              | Object identities and sizes from pack inspection.                                                        | Already populated by step 4.                                      |
+| `tags()`                       | Annotated tags introduced by this push.                                                                  | Populated by step 4.                                              |
 | `push_cert()` *(planned)*      | `Option<&PushCert>` — parsed `git push --signed` certificate, if the client sent one.                    | Already parsed by step 1; `verify()` on it runs lazily, same as commit signatures. |
 | `receipt()` *(planned)*        | Owned `PushReceipt` — every ref, every new commit's verification status, the push-cert's verification status. See [§ `Comparison::receipt`](#comparisonreceipt--an-audit-log-convenience). | Default method built from the accessors above; pays only for what wasn't already cached. |
 
@@ -537,7 +541,7 @@ workflow `release.yml` on branch `main`".
 | Computing `new_commits` per ref   | Mizzle, lazily via `Comparison::new_commits`                 |
 | Computing `dropped_commits`       | Mizzle, lazily via `Comparison::dropped_commits`             |
 | Computing path-level `RefDiff`    | Mizzle, lazily via `Comparison::ref_diff`                    |
-| Extracting commit metadata        | Mizzle (`inspect_ingested`)                                  |
+| Extracting commit metadata        | Mizzle (`inspect_quarantine`)                                |
 | Reconstructing signed payload     | Mizzle (`sigverify.rs`), lazily at verify time               |
 | Signature crypto (PGP/SSH/X.509)  | Mizzle, lazily via `Comparison::verify` (planned, Phase C)   |
 | Resolving keys for a signer       | Forge (`verification_keys`)                                  |
@@ -566,10 +570,16 @@ workflow `release.yml` on branch `main`".
   hits `max_reachable_commits`) — the accessor returns a structured
   error. The forge can treat this as a policy violation ("push too
   large") or as an infrastructure failure (rejected with a log line).
-- **`authorize_push` returns `Err`** — `rollback_ingest` is called,
+- **`authorize_push` returns `Err`** — the quarantine is discarded,
   every ref in the push receives `ng <refname> <reason>`, no refs are
   updated, no `post_receive` fires. Auth is all-or-nothing for the
   push, not per-ref.
+- **The pack exceeds `max_pack_bytes`** — every ref receives
+  `ng <refname> pack exceeds the maximum size of N bytes`; nothing is
+  stored and auth is not consulted.
+- **A ref moved since the client read it** (compare-and-swap failure at
+  promote) — every ref receives `ng <refname> failed to update refs: …`,
+  no ref moves, the quarantine is discarded, no `post_receive` fires.
 
 ## Cross-references
 

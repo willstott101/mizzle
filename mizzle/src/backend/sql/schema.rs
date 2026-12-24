@@ -35,6 +35,34 @@ pub(super) async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
             position    INTEGER NOT NULL,
             PRIMARY KEY (repo_id, commit_oid, position)
         );
+
+        -- Pushed objects awaiting auth.  Promoted into `objects` /
+        -- `commit_parents` when the push is accepted, deleted otherwise.
+        -- Rows whose `created_at` is old belong to a server that crashed
+        -- mid-push and can be deleted.
+        CREATE TABLE IF NOT EXISTS quarantines (
+            id          INTEGER PRIMARY KEY,
+            repo_id     INTEGER NOT NULL REFERENCES repositories(id),
+            created_at  INTEGER NOT NULL     -- unix seconds
+        );
+
+        CREATE TABLE IF NOT EXISTS quarantine_objects (
+            quarantine_id  INTEGER NOT NULL,
+            repo_id        INTEGER NOT NULL,
+            oid            BLOB NOT NULL,
+            kind           INTEGER NOT NULL,
+            data           BLOB NOT NULL,
+            PRIMARY KEY (quarantine_id, oid)
+        );
+
+        CREATE TABLE IF NOT EXISTS quarantine_parents (
+            quarantine_id  INTEGER NOT NULL,
+            repo_id        INTEGER NOT NULL,
+            commit_oid     BLOB NOT NULL,
+            parent_oid     BLOB NOT NULL,
+            position       INTEGER NOT NULL,
+            PRIMARY KEY (quarantine_id, commit_oid, position)
+        );
         "#,
     )
     .execute(pool)

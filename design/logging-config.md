@@ -73,7 +73,8 @@ What *is* worth exposing falls into two categories:
 There is no `ServerConfig` or `SshConfig` yet.  What exists:
 
 - `ProtocolLimits` (in `mizzle-proto`) — passed to every serve entry
-  point and to `ssh::run` / `run_on_socket`.
+  point and to `ssh::run` / `run_on_socket`.  It includes
+  `max_pack_bytes`, the push size cap.
 - `ComparisonOptions` (`max_reachable_commits`) — currently always the
   default inside `serve.rs`, not exposed to callers.
 - `ssh::run` / `run_on_socket` take a raw `russh::server::Config`.
@@ -89,13 +90,11 @@ pub struct ServerConfig {
     /// Included in capability advertisements (`agent=<value>`).
     /// Default: `"mizzle/<version>"`.
     pub agent: String,
-
-    /// Maximum pack size in bytes accepted on push.  `None` = unlimited
-    /// (the forge or reverse proxy is responsible for body limits).
-    /// Default: `None`.
-    pub max_pack_bytes: Option<u64>,
 }
 ```
+
+(The push size cap, once proposed here, now lives on `ProtocolLimits`
+as `max_pack_bytes`.)
 
 Anything transport-specific lives on the transport's own config:
 

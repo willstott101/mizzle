@@ -11,6 +11,7 @@
 //! 0x04  ref          | repo_id(8) | name      → oid[20]
 //! 0x05  obj          | repo_id(8) | oid(20)   → kind(u8) ‖ raw object bytes
 //! 0x06  par          | repo_id(8) | commit(20) | pos(u16 BE) → parent_oid[20]
+//! 0x07  pending      | repo_id(8) | push_id(16) → created_at (u64 BE unix secs)
 //! ```
 //!
 //! Big-endian everywhere so byte-ordered range scans match numeric / OID
@@ -24,6 +25,7 @@ pub const PREFIX_REPO_META: u8 = 0x03;
 pub const PREFIX_REF: u8 = 0x04;
 pub const PREFIX_OBJ: u8 = 0x05;
 pub const PREFIX_PAR: u8 = 0x06;
+pub const PREFIX_PENDING: u8 = 0x07;
 
 pub const REPO_META_EXISTS: u8 = 0x00;
 pub const REPO_META_HEAD: u8 = 0x01;
@@ -95,6 +97,16 @@ pub fn par(repo_id: u64, commit_oid: &ObjectId, pos: u16) -> Vec<u8> {
     k.extend_from_slice(&repo_id.to_be_bytes());
     k.extend_from_slice(commit_oid.as_bytes());
     k.extend_from_slice(&pos.to_be_bytes());
+    k
+}
+
+/// Marker for a push whose objects are written but not yet accepted.  See
+/// [`KvQuarantine`](super::KvQuarantine).
+pub fn pending(repo_id: u64, push_id: &[u8; 16]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(25);
+    k.push(PREFIX_PENDING);
+    k.extend_from_slice(&repo_id.to_be_bytes());
+    k.extend_from_slice(push_id);
     k
 }
 

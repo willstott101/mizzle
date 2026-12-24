@@ -8,11 +8,14 @@
 
 mod graph;
 mod objects;
+mod quarantine;
 mod refs;
 pub(crate) mod schema;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use futures_lite::AsyncRead;
 
 use anyhow::{Context, Result};
 use gix::ObjectId;
@@ -44,19 +47,71 @@ pub struct SqlRepo {
     pool: SqlitePool,
     /// Row id in the `repositories` table.
     repo_db_id: i64,
+    /// Set on a quarantine view: reads also see this quarantine's rows.
+    quarantine: Option<i64>,
 }
 
-/// Opaque handle for an ingested pack, used for rollback on auth failure.
-pub struct SqlIngestedPack {
-    /// Wrapped in `Mutex<Option<…>>` so `inspect_ingested` (which takes `&self`)
-    /// can move the metadata out exactly once.  The protocol never calls
-    /// `inspect_ingested` more than once per ingest.
+impl SqlRepo {
+    fn scope(&self) -> Scope {
+        Scope {
+            repo: self.repo_db_id,
+            quarantine: self.quarantine,
+        }
+    }
+}
+
+/// Which rows a read can see: one repository's live rows, plus optionally
+/// one quarantine's staged rows.
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    pub(super) repo: i64,
+    pub(super) quarantine: Option<i64>,
+}
+
+impl Scope {
+    /// Live rows only: what fetch serves.
+    pub(super) fn live(repo: i64) -> Self {
+        Scope {
+            repo,
+            quarantine: None,
+        }
+    }
+
+    /// Table expression for objects, with the `objects` table's columns.
+    pub(super) fn objects(&self) -> String {
+        match self.quarantine {
+            None => "objects".into(),
+            // `q` is an i64 from our own table, so inlining it is safe.
+            Some(q) => format!(
+                "(SELECT repo_id, oid, kind, data FROM objects \
+                  UNION ALL \
+                  SELECT repo_id, oid, kind, data FROM quarantine_objects \
+                   WHERE quarantine_id = {q})"
+            ),
+        }
+    }
+
+    /// Table expression for the commit graph, with `commit_parents`' columns.
+    pub(super) fn parents(&self) -> String {
+        match self.quarantine {
+            None => "commit_parents".into(),
+            Some(q) => format!(
+                "(SELECT repo_id, commit_oid, parent_oid, position FROM commit_parents \
+                  UNION ALL \
+                  SELECT repo_id, commit_oid, parent_oid, position FROM quarantine_parents \
+                   WHERE quarantine_id = {q})"
+            ),
+        }
+    }
+}
+
+/// A pushed pack staged in the `quarantine_*` tables until auth passes.
+pub struct SqlQuarantine {
+    id: i64,
+    /// Wrapped in `Mutex<Option<…>>` so `inspect_quarantine` (which takes
+    /// `&self`) can move the metadata out.  The protocol calls it once.
     metadata: Mutex<Option<PackMetadata>>,
-    /// OIDs inserted during this ingest (for potential rollback).
-    #[allow(dead_code)] // reserved for future GC
-    inserted_oids: Vec<ObjectId>,
-    #[allow(dead_code)] // reserved for future GC
-    repo_db_id: i64,
+    pool: SqlitePool,
 }
 
 // ---------------------------------------------------------------------------
@@ -88,7 +143,7 @@ impl SqlBackend {
 impl StorageBackend for SqlBackend {
     type RepoId = PathBuf;
     type Repo = SqlRepo;
-    type IngestedPack = SqlIngestedPack;
+    type Quarantine = SqlQuarantine;
 
     fn open(&self, id: &PathBuf) -> impl std::future::Future<Output = Result<SqlRepo>> + Send {
         let pool = self.pool.clone();
@@ -104,6 +159,7 @@ impl StorageBackend for SqlBackend {
                 Some((db_id,)) => Ok(SqlRepo {
                     pool,
                     repo_db_id: db_id,
+                    quarantine: None,
                 }),
                 None => anyhow::bail!("{path:?} does not appear to be a git repository"),
             }
@@ -164,9 +220,9 @@ impl StorageBackend for SqlBackend {
         oid: &ObjectId,
     ) -> impl std::future::Future<Output = Result<bool>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
+        let scope = repo.scope();
         let oid = *oid;
-        async move { objects::has_object(&pool, db_id, &oid).await }
+        async move { objects::has_object(&pool, scope, &oid).await }
     }
 
     fn has_objects(
@@ -175,9 +231,9 @@ impl StorageBackend for SqlBackend {
         oids: &[ObjectId],
     ) -> impl std::future::Future<Output = Result<Vec<bool>>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
+        let scope = repo.scope();
         let oids = oids.to_vec();
-        async move { objects::has_objects(&pool, db_id, &oids).await }
+        async move { objects::has_objects(&pool, scope, &oids).await }
     }
 
     fn read_commit_info(
@@ -186,8 +242,8 @@ impl StorageBackend for SqlBackend {
         oid: ObjectId,
     ) -> impl std::future::Future<Output = Result<CommitInfo>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
-        async move { objects::read_commit_info(&pool, db_id, oid).await }
+        let scope = repo.scope();
+        async move { objects::read_commit_info(&pool, scope, oid).await }
     }
 
     fn read_blob(
@@ -197,8 +253,8 @@ impl StorageBackend for SqlBackend {
         cap: u64,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
-        async move { objects::read_blob(&pool, db_id, oid, cap).await }
+        let scope = repo.scope();
+        async move { objects::read_blob(&pool, scope, oid, cap).await }
     }
 
     fn read_object_raw(
@@ -208,8 +264,8 @@ impl StorageBackend for SqlBackend {
         cap: u64,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
-        async move { objects::read_object_raw(&pool, db_id, oid, cap).await }
+        let scope = repo.scope();
+        async move { objects::read_object_raw(&pool, scope, oid, cap).await }
     }
 
     fn compute_push_kind(
@@ -218,10 +274,10 @@ impl StorageBackend for SqlBackend {
         update: &RefUpdate,
     ) -> impl std::future::Future<Output = PushKind> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
+        let scope = repo.scope();
         let old_oid = update.old_oid;
         let new_oid = update.new_oid;
-        async move { graph::compute_push_kind(&pool, db_id, old_oid, new_oid).await }
+        async move { graph::compute_push_kind(&pool, scope, old_oid, new_oid).await }
     }
 
     fn build_pack(
@@ -244,49 +300,76 @@ impl StorageBackend for SqlBackend {
         async move { objects::build_pack(&pool, db_id, &want, &have, &opts, &cache_dir).await }
     }
 
-    fn ingest_pack(
+    fn quarantine_pack<R>(
         &self,
         repo: &SqlRepo,
-        staged_pack: &Path,
-    ) -> impl std::future::Future<Output = Result<Option<SqlIngestedPack>>> + Send {
+        pack: R,
+    ) -> impl std::future::Future<Output = Result<Option<SqlQuarantine>>> + Send
+    where
+        R: AsyncRead + Unpin + Send,
+    {
         let pool = repo.pool.clone();
         let db_id = repo.repo_db_id;
-        let staged = staged_pack.to_path_buf();
         async move {
-            match objects::ingest_pack(&pool, db_id, &staged).await? {
-                Some((metadata, inserted_oids)) => Ok(Some(SqlIngestedPack {
+            let Some(staged) = crate::receive::stage_pack(pack, None).await? else {
+                return Ok(None);
+            };
+            Ok(quarantine::quarantine_pack(&pool, db_id, staged.path())
+                .await?
+                .map(|(id, metadata)| SqlQuarantine {
+                    id,
                     metadata: Mutex::new(Some(metadata)),
-                    inserted_oids,
-                    repo_db_id: db_id,
-                })),
-                None => Ok(None),
-            }
+                    pool,
+                }))
         }
     }
 
-    fn inspect_ingested(
+    fn quarantine_view(
         &self,
-        pack: &SqlIngestedPack,
+        repo: &SqlRepo,
+        quarantine: &SqlQuarantine,
+    ) -> impl std::future::Future<Output = Result<SqlRepo>> + Send {
+        let view = SqlRepo {
+            pool: repo.pool.clone(),
+            repo_db_id: repo.repo_db_id,
+            quarantine: Some(quarantine.id),
+        };
+        async move { Ok(view) }
+    }
+
+    fn inspect_quarantine(
+        &self,
+        quarantine: &SqlQuarantine,
     ) -> impl std::future::Future<Output = Result<PackMetadata>> + Send {
-        // Take the pre-computed metadata out of the Mutex.  The protocol
-        // only calls inspect_ingested once per ingest.
-        let result = pack
+        let result = quarantine
             .metadata
             .lock()
             .map_err(|_| anyhow::anyhow!("metadata mutex poisoned"))
             .and_then(|mut guard| {
                 guard
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("inspect_ingested called more than once"))
+                    .ok_or_else(|| anyhow::anyhow!("inspect_quarantine called more than once"))
             });
         async move { result }
     }
 
-    fn rollback_ingest(
+    fn promote(
         &self,
-        _pack: SqlIngestedPack,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async { /* no-op — orphan objects are harmless */ }
+        repo: &SqlRepo,
+        quarantine: SqlQuarantine,
+        updates: &[RefUpdate],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        let owned: Vec<(ObjectId, ObjectId, String)> = updates
+            .iter()
+            .map(|u| (u.old_oid, u.new_oid, u.refname.clone()))
+            .collect();
+        let pool = repo.pool.clone();
+        let db_id = repo.repo_db_id;
+        async move { quarantine::promote(&pool, db_id, quarantine.id, &owned).await }
+    }
+
+    fn discard(&self, quarantine: SqlQuarantine) -> impl std::future::Future<Output = ()> + Send {
+        async move { quarantine::discard(&quarantine.pool, quarantine.id).await }
     }
 
     fn reachable_excluding(
@@ -298,10 +381,10 @@ impl StorageBackend for SqlBackend {
     ) -> impl std::future::Future<Output = std::result::Result<Vec<ObjectId>, ReachableError>> + Send
     {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
+        let scope = repo.scope();
         let from = from.to_vec();
         let excluding = excluding.to_vec();
-        async move { graph::reachable_excluding(&pool, db_id, &from, &excluding, cap).await }
+        async move { graph::reachable_excluding(&pool, scope, &from, &excluding, cap).await }
     }
 
     fn tree_diff(
@@ -311,7 +394,7 @@ impl StorageBackend for SqlBackend {
         child_tree: ObjectId,
     ) -> impl std::future::Future<Output = Result<RefDiff>> + Send {
         let pool = repo.pool.clone();
-        let db_id = repo.repo_db_id;
-        async move { objects::tree_diff(&pool, db_id, parent_tree, child_tree).await }
+        let scope = repo.scope();
+        async move { objects::tree_diff(&pool, scope, parent_tree, child_tree).await }
     }
 }

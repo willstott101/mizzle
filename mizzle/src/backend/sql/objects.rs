@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use gix::ObjectId;
 use sqlx::SqlitePool;
 
+use super::Scope;
 use crate::backend::{ObjectKind, PackMetadata, PackObject};
 
 /// Object kind integer constants matching the schema:
@@ -14,6 +15,17 @@ const KIND_BLOB: i32 = 0;
 const KIND_TREE: i32 = 1;
 const KIND_COMMIT: i32 = 2;
 const KIND_TAG: i32 = 3;
+
+/// Map a schema kind integer to a [`gix_object::Kind`].
+pub(super) fn kind_from_int(kind: i32) -> Result<gix_object::Kind> {
+    Ok(match kind {
+        KIND_BLOB => gix_object::Kind::Blob,
+        KIND_TREE => gix_object::Kind::Tree,
+        KIND_COMMIT => gix_object::Kind::Commit,
+        KIND_TAG => gix_object::Kind::Tag,
+        other => anyhow::bail!("corrupt object kind in database: {other}"),
+    })
+}
 
 /// Return the OID's raw bytes as `&[u8]` for sqlx binding.
 pub(super) fn oid_bytes(oid: &ObjectId) -> &[u8] {
@@ -26,14 +38,16 @@ pub(super) fn parse_oid(bytes: &[u8]) -> Result<ObjectId> {
 }
 
 /// Check whether an object exists in the repository.
-pub(super) async fn has_object(pool: &SqlitePool, repo_db_id: i64, oid: &ObjectId) -> Result<bool> {
-    let row: (bool,) =
-        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM objects WHERE repo_id = ? AND oid = ?)")
-            .bind(repo_db_id)
-            .bind(oid_bytes(oid))
-            .fetch_one(pool)
-            .await
-            .context("checking object existence")?;
+pub(super) async fn has_object(pool: &SqlitePool, scope: Scope, oid: &ObjectId) -> Result<bool> {
+    let row: (bool,) = sqlx::query_as(&format!(
+        "SELECT EXISTS(SELECT 1 FROM {src} WHERE repo_id = ? AND oid = ?)",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(oid))
+    .fetch_one(pool)
+    .await
+    .context("checking object existence")?;
 
     Ok(row.0)
 }
@@ -45,12 +59,12 @@ pub(super) async fn has_object(pool: &SqlitePool, repo_db_id: i64, oid: &ObjectI
 /// a temp table or chunked `IN (...)` clauses.
 pub(super) async fn has_objects(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oids: &[ObjectId],
 ) -> Result<Vec<bool>> {
     let mut results = Vec::with_capacity(oids.len());
     for oid in oids {
-        results.push(has_object(pool, repo_db_id, oid).await?);
+        results.push(has_object(pool, scope, oid).await?);
     }
     Ok(results)
 }
@@ -59,18 +73,20 @@ pub(super) async fn has_objects(
 /// is not found, not a blob, or larger than the cap.
 pub(super) async fn read_blob(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oid: ObjectId,
     cap: u64,
 ) -> Result<Option<Vec<u8>>> {
     // Check kind and length without deserialising the data column.
-    let row: Option<(i32, i64)> =
-        sqlx::query_as("SELECT kind, LENGTH(data) FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&oid))
-            .fetch_optional(pool)
-            .await
-            .context("reading blob metadata")?;
+    let row: Option<(i32, i64)> = sqlx::query_as(&format!(
+        "SELECT kind, LENGTH(data) FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(&oid))
+    .fetch_optional(pool)
+    .await
+    .context("reading blob metadata")?;
 
     match row {
         Some((kind, len)) => {
@@ -82,13 +98,15 @@ pub(super) async fn read_blob(
     }
 
     // Object exists, is a blob, and fits within cap — fetch the data.
-    let (data,): (Vec<u8>,) =
-        sqlx::query_as("SELECT data FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&oid))
-            .fetch_one(pool)
-            .await
-            .context("reading blob data")?;
+    let (data,): (Vec<u8>,) = sqlx::query_as(&format!(
+        "SELECT data FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(&oid))
+    .fetch_one(pool)
+    .await
+    .context("reading blob data")?;
 
     Ok(Some(data))
 }
@@ -97,18 +115,20 @@ pub(super) async fn read_blob(
 /// `Ok(None)` if the object is not found or larger than the cap.
 pub(super) async fn read_object_raw(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oid: ObjectId,
     cap: u64,
 ) -> Result<Option<Vec<u8>>> {
     // Check length without deserialising the data column.
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT LENGTH(data) FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&oid))
-            .fetch_optional(pool)
-            .await
-            .context("reading object length")?;
+    let row: Option<(i64,)> = sqlx::query_as(&format!(
+        "SELECT LENGTH(data) FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(&oid))
+    .fetch_optional(pool)
+    .await
+    .context("reading object length")?;
 
     match row {
         Some((len,)) if (len as u64) > cap => return Ok(None),
@@ -117,13 +137,15 @@ pub(super) async fn read_object_raw(
     }
 
     // Object exists and fits within cap — fetch the data.
-    let (data,): (Vec<u8>,) =
-        sqlx::query_as("SELECT data FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&oid))
-            .fetch_one(pool)
-            .await
-            .context("reading object data")?;
+    let (data,): (Vec<u8>,) = sqlx::query_as(&format!(
+        "SELECT data FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(&oid))
+    .fetch_one(pool)
+    .await
+    .context("reading object data")?;
 
     Ok(Some(data))
 }
@@ -133,16 +155,16 @@ pub(super) async fn read_object_raw(
 // ---------------------------------------------------------------------------
 
 /// A single extracted object ready for SQL insertion.
-struct ExtractedObject {
-    oid: ObjectId,
-    kind: i32,
-    data: Vec<u8>,
+pub(super) struct ExtractedObject {
+    pub(super) oid: ObjectId,
+    pub(super) kind: i32,
+    pub(super) data: Vec<u8>,
     /// For commits: (parent_oid, position) pairs.
-    parents: Vec<(ObjectId, i32)>,
+    pub(super) parents: Vec<(ObjectId, i32)>,
 }
 
 /// Extract all objects from a pack file (CPU-bound, runs in `spawn_blocking`).
-fn extract_pack(pack_path: &Path) -> Result<(Vec<ExtractedObject>, PackMetadata)> {
+pub(super) fn extract_pack(pack_path: &Path) -> Result<(Vec<ExtractedObject>, PackMetadata)> {
     use gix_pack::data::{decode::header::ResolvedBase, entry::Header};
 
     let bundle =
@@ -240,71 +262,6 @@ fn extract_pack(pack_path: &Path) -> Result<(Vec<ExtractedObject>, PackMetadata)
     ))
 }
 
-/// Ingest a staged pack file: extract objects, insert into SQL, return metadata.
-///
-/// Returns `None` if the pack contained zero objects.
-pub(super) async fn ingest_pack(
-    pool: &SqlitePool,
-    repo_db_id: i64,
-    staged_pack: &Path,
-) -> Result<Option<(PackMetadata, Vec<ObjectId>)>> {
-    // Check pack header for zero objects.
-    let header = {
-        let mut file = std::fs::File::open(staged_pack).context("opening staged pack")?;
-        let mut buf = [0u8; 12];
-        std::io::Read::read_exact(&mut file, &mut buf).context("reading pack header")?;
-        buf
-    };
-    if mizzle_proto::receive::pack_object_count(&header).unwrap_or(0) == 0 {
-        return Ok(None);
-    }
-
-    // CPU-bound: extract all objects from the pack.
-    let pack_path = staged_pack.to_path_buf();
-    let (extracted, metadata) = tokio::task::spawn_blocking(move || extract_pack(&pack_path))
-        .await
-        .map_err(|e| anyhow::anyhow!("extract task panicked: {e}"))??;
-
-    if extracted.is_empty() {
-        return Ok(None);
-    }
-
-    // Batch insert into SQL.
-    let mut inserted_oids = Vec::with_capacity(extracted.len());
-    let mut tx = pool.begin().await.context("beginning ingest transaction")?;
-
-    for obj in &extracted {
-        sqlx::query("INSERT OR IGNORE INTO objects (repo_id, oid, kind, data) VALUES (?, ?, ?, ?)")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&obj.oid))
-            .bind(obj.kind)
-            .bind(&obj.data[..])
-            .execute(&mut *tx)
-            .await
-            .context("inserting object")?;
-
-        inserted_oids.push(obj.oid);
-
-        // Insert commit parents.
-        for (parent_oid, position) in &obj.parents {
-            sqlx::query(
-                "INSERT OR IGNORE INTO commit_parents (repo_id, commit_oid, parent_oid, position) VALUES (?, ?, ?, ?)",
-            )
-            .bind(repo_db_id)
-            .bind(oid_bytes(&obj.oid))
-            .bind(oid_bytes(parent_oid))
-            .bind(position)
-            .execute(&mut *tx)
-            .await
-            .context("inserting commit parent")?;
-        }
-    }
-
-    tx.commit().await.context("committing ingest transaction")?;
-
-    Ok(Some((metadata, inserted_oids)))
-}
-
 // ---------------------------------------------------------------------------
 // Build pack
 // ---------------------------------------------------------------------------
@@ -330,9 +287,10 @@ pub(super) async fn build_pack(
     }
 
     // 1. Enumerate commit OIDs: want-reachable minus have-reachable.
-    let want_commits = super::graph::reachable_excluding(pool, repo_db_id, want, have, usize::MAX)
-        .await
-        .map_err(|e| anyhow::anyhow!("reachable walk for build_pack: {e}"))?;
+    let want_commits =
+        super::graph::reachable_excluding(pool, Scope::live(repo_db_id), want, have, usize::MAX)
+            .await
+            .map_err(|e| anyhow::anyhow!("reachable walk for build_pack: {e}"))?;
 
     // 2. Walk trees of those commits to collect all unique OIDs.
     let mut needed_oids = std::collections::HashSet::new();
@@ -369,7 +327,7 @@ pub(super) async fn build_pack(
     //    closure of have tips.
     if !have.is_empty() {
         let have_commits =
-            super::graph::reachable_excluding(pool, repo_db_id, have, &[], usize::MAX)
+            super::graph::reachable_excluding(pool, Scope::live(repo_db_id), have, &[], usize::MAX)
                 .await
                 .map_err(|e| anyhow::anyhow!("have-side walk: {e}"))?;
         let mut have_oids = std::collections::HashSet::new();
@@ -625,7 +583,7 @@ impl std::io::Write for &ChunkBuffer {
 /// `gix_diff::tree` with a `Find` impl backed by that map.
 pub(super) async fn tree_diff(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     parent_tree: Option<ObjectId>,
     child_tree: ObjectId,
 ) -> Result<crate::auth_types::RefDiff> {
@@ -637,8 +595,8 @@ pub(super) async fn tree_diff(
 
     // Pre-fetch all tree objects reachable from both sides into memory.
     let mut store = MemObjectStore::new();
-    fetch_trees_recursive(pool, repo_db_id, &lhs, &mut store).await?;
-    fetch_trees_recursive(pool, repo_db_id, &rhs, &mut store).await?;
+    fetch_trees_recursive(pool, scope, &lhs, &mut store).await?;
+    fetch_trees_recursive(pool, scope, &rhs, &mut store).await?;
 
     // Run the diff synchronously (CPU-bound, but tree diffs are small).
     tokio::task::spawn_blocking(move || {
@@ -746,7 +704,7 @@ impl gix_object::Find for MemObjectStore {
 /// Recursively fetch a tree and all its subtrees from SQL into the store.
 async fn fetch_trees_recursive(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oid: &ObjectId,
     store: &mut MemObjectStore,
 ) -> Result<()> {
@@ -764,13 +722,15 @@ async fn fetch_trees_recursive(
         return Ok(());
     }
 
-    let row: Option<(i32, Vec<u8>)> =
-        sqlx::query_as("SELECT kind, data FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(oid))
-            .fetch_optional(pool)
-            .await
-            .with_context(|| format!("fetching tree {oid}"))?;
+    let row: Option<(i32, Vec<u8>)> = sqlx::query_as(&format!(
+        "SELECT kind, data FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(oid))
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("fetching tree {oid}"))?;
 
     let (kind_int, data) = row.with_context(|| format!("tree {oid} not found"))?;
     if kind_int != KIND_TREE {
@@ -788,7 +748,7 @@ async fn fetch_trees_recursive(
         if entry.mode.is_tree() {
             let child_oid = entry.oid.to_owned();
             // Box the recursive future to avoid infinite-size type.
-            Box::pin(fetch_trees_recursive(pool, repo_db_id, &child_oid, store)).await?;
+            Box::pin(fetch_trees_recursive(pool, scope, &child_oid, store)).await?;
         }
     }
 
@@ -802,16 +762,18 @@ async fn fetch_trees_recursive(
 /// Read commit metadata for a commit already in the repository.
 pub(super) async fn read_commit_info(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oid: ObjectId,
 ) -> Result<crate::auth_types::CommitInfo> {
-    let row: Option<(i32, Vec<u8>)> =
-        sqlx::query_as("SELECT kind, data FROM objects WHERE repo_id = ? AND oid = ?")
-            .bind(repo_db_id)
-            .bind(oid_bytes(&oid))
-            .fetch_optional(pool)
-            .await
-            .context("reading commit")?;
+    let row: Option<(i32, Vec<u8>)> = sqlx::query_as(&format!(
+        "SELECT kind, data FROM {src} WHERE repo_id = ? AND oid = ?",
+        src = scope.objects()
+    ))
+    .bind(scope.repo)
+    .bind(oid_bytes(&oid))
+    .fetch_optional(pool)
+    .await
+    .context("reading commit")?;
 
     match row {
         Some((kind, data)) => {

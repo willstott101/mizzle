@@ -59,7 +59,7 @@ dual_backend_test!(
 // modifies a large file it has cloned, git delta-compresses the new blob
 // against the existing one and omits the base from the pack.  The receiver
 // must resolve the base from its ODB via the thin-pack resolver in
-// `ingest_pack_sync`.  Passing `None` there caused "object not found" on any
+// `quarantine_pack`.  Passing `None` there caused "object not found" on any
 // repo large enough for git to choose cross-pack deltas.
 dual_backend_test!(
     test_push_thin_pack,

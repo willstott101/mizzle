@@ -102,6 +102,17 @@ pub(super) async fn update_refs(
     repo_id: u64,
     updates: &[(ObjectId, ObjectId, String)],
 ) -> Result<()> {
+    update_refs_and_delete(db, repo_id, updates, None).await
+}
+
+/// [`update_refs`], also deleting `also_delete` in the same transaction
+/// (used to clear a push's pending marker as its refs land).
+pub(super) async fn update_refs_and_delete(
+    db: &TransactionClient,
+    repo_id: u64,
+    updates: &[(ObjectId, ObjectId, String)],
+    also_delete: Option<Vec<u8>>,
+) -> Result<()> {
     let null = ObjectId::null(gix_hash::Kind::Sha1);
 
     let mut t = db
@@ -142,6 +153,9 @@ pub(super) async fn update_refs(
                     .await
                     .context("write ref")?;
             }
+        }
+        if let Some(key) = also_delete {
+            t.delete(key).await.context("delete pending marker")?;
         }
         Ok(())
     }

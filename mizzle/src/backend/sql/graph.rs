@@ -7,6 +7,7 @@ use crate::backend::ReachableError;
 use crate::traits::PushKind;
 
 use super::objects::{oid_bytes, parse_oid};
+use super::Scope;
 
 /// Classify a ref update as Create / Delete / FastForward / ForcePush.
 ///
@@ -14,7 +15,7 @@ use super::objects::{oid_bytes, parse_oid};
 /// ancestor of `new_oid` using a recursive CTE on `commit_parents`.
 pub(super) async fn compute_push_kind(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     old_oid: ObjectId,
     new_oid: ObjectId,
 ) -> PushKind {
@@ -25,7 +26,7 @@ pub(super) async fn compute_push_kind(
         return PushKind::Delete;
     }
 
-    let is_ancestor = is_ancestor(pool, repo_db_id, &old_oid, &new_oid).await;
+    let is_ancestor = is_ancestor(pool, scope, &old_oid, &new_oid).await;
     if is_ancestor.unwrap_or(false) {
         PushKind::FastForward
     } else {
@@ -37,25 +38,26 @@ pub(super) async fn compute_push_kind(
 /// commit-parent graph via a recursive CTE.
 async fn is_ancestor(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     ancestor: &ObjectId,
     descendant: &ObjectId,
 ) -> anyhow::Result<bool> {
-    let row: (bool,) = sqlx::query_as(
+    let row: (bool,) = sqlx::query_as(&format!(
         r#"
         WITH RECURSIVE ancestors(oid) AS (
             SELECT ?1
             UNION ALL
             SELECT cp.parent_oid
-              FROM commit_parents cp
+              FROM {parents} cp
               JOIN ancestors a ON cp.commit_oid = a.oid
              WHERE cp.repo_id = ?2
         )
         SELECT EXISTS(SELECT 1 FROM ancestors WHERE oid = ?3)
         "#,
-    )
+        parents = scope.parents()
+    ))
     .bind(oid_bytes(descendant))
-    .bind(repo_db_id)
+    .bind(scope.repo)
     .bind(oid_bytes(ancestor))
     .fetch_one(pool)
     .await?;
@@ -70,7 +72,7 @@ async fn is_ancestor(
 /// pre-loaded into a temporary table-valued expression for efficient pruning.
 pub(super) async fn reachable_excluding(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     from: &[ObjectId],
     excluding: &[ObjectId],
     cap: usize,
@@ -96,7 +98,7 @@ pub(super) async fn reachable_excluding(
     // Collect the excluding set.
     let mut exclude_set = std::collections::HashSet::new();
     for oid in excluding {
-        collect_ancestors(pool, repo_db_id, oid, &mut exclude_set).await?;
+        collect_ancestors(pool, scope, oid, &mut exclude_set).await?;
     }
 
     // BFS from `from` tips, pruning at exclude_set, respecting cap.
@@ -117,10 +119,11 @@ pub(super) async fn reachable_excluding(
         result.push(oid);
 
         // Fetch parents of this commit.
-        let parents: Vec<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT parent_oid FROM commit_parents WHERE repo_id = ? AND commit_oid = ? ORDER BY position",
-        )
-        .bind(repo_db_id)
+        let parents: Vec<(Vec<u8>,)> = sqlx::query_as(&format!(
+            "SELECT parent_oid FROM {} WHERE repo_id = ? AND commit_oid = ? ORDER BY position",
+            scope.parents()
+        ))
+        .bind(scope.repo)
         .bind(oid_bytes(&oid))
         .fetch_all(pool)
         .await
@@ -140,26 +143,27 @@ pub(super) async fn reachable_excluding(
 /// Recursively collect all ancestors of `oid` (inclusive) into `set`.
 async fn collect_ancestors(
     pool: &SqlitePool,
-    repo_db_id: i64,
+    scope: Scope,
     oid: &ObjectId,
     set: &mut std::collections::HashSet<ObjectId>,
 ) -> Result<(), ReachableError> {
     // Use the recursive CTE to get all ancestors in one query.
-    let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as(&format!(
         r#"
         WITH RECURSIVE ancestors(oid) AS (
             SELECT ?1
             UNION ALL
             SELECT cp.parent_oid
-              FROM commit_parents cp
+              FROM {parents} cp
               JOIN ancestors a ON cp.commit_oid = a.oid
              WHERE cp.repo_id = ?2
         )
         SELECT oid FROM ancestors
         "#,
-    )
+        parents = scope.parents()
+    ))
     .bind(oid_bytes(oid))
-    .bind(repo_db_id)
+    .bind(scope.repo)
     .fetch_all(pool)
     .await
     .map_err(|e| ReachableError::Other(anyhow::anyhow!("collecting ancestors: {e}")))?;

@@ -7,6 +7,7 @@ use gix::ObjectId;
 use tikv_client::TransactionClient;
 
 use super::{keys, txn};
+use crate::backend::pack_file::{index_pack, BlockingFind};
 use crate::backend::{ObjectKind, PackMetadata, PackObject};
 
 /// Kind constants matching the SQL backend so we can copy / paste integration
@@ -236,39 +237,63 @@ fn extract_pack(pack_path: &Path) -> Result<(Vec<ExtractedObject>, PackMetadata)
     ))
 }
 
-pub(super) async fn ingest_pack(
+/// Write a pushed pack's objects into the store, recording a pending marker
+/// under `push_id` in the same transaction.
+///
+/// The objects land at their final keys (no ref points at them yet); see
+/// [`KvQuarantine`](super::KvQuarantine) for why.  Returns the metadata, or
+/// `None` if the pack contains no objects.
+pub(super) async fn quarantine_pack(
     db: &TransactionClient,
     repo_id: u64,
     staged_pack: &Path,
-) -> Result<Option<(PackMetadata, Vec<ObjectId>)>> {
-    // Header check: skip empty packs without touching the KV.
-    let header = {
-        let mut f = std::fs::File::open(staged_pack).context("opening staged pack")?;
-        let mut buf = [0u8; 12];
-        std::io::Read::read_exact(&mut f, &mut buf).context("reading pack header")?;
-        buf
+    pending_key: Vec<u8>,
+) -> Result<Option<PackMetadata>> {
+    // Index the pack (resolving thin-pack bases from the store), then decode
+    // every object.  CPU- and disk-bound, so off the async executor.
+    let staged = staged_pack.to_path_buf();
+    let lookup_db = db.clone();
+    let handle = tokio::runtime::Handle::current();
+    let extracted = tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().context("creating pack index dir")?;
+        let thin_bases = BlockingFind {
+            handle,
+            lookup: move |oid: ObjectId| {
+                let db = lookup_db.clone();
+                async move {
+                    match read_object_with_kind(&db, repo_id, oid, u64::MAX).await? {
+                        Some((kind, data)) => Ok(Some((kind_from_byte(kind)?, data))),
+                        None => Ok(None),
+                    }
+                }
+            },
+        };
+        match index_pack(&staged, dir.path(), thin_bases)? {
+            Some(pack) => extract_pack(&pack).map(Some),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("extract task panicked: {e}"))??;
+
+    let Some((extracted, metadata)) = extracted else {
+        return Ok(None);
     };
-    if mizzle_proto::receive::pack_object_count(&header).unwrap_or(0) == 0 {
-        return Ok(None);
-    }
-
-    let pack_path = staged_pack.to_path_buf();
-    let (extracted, metadata) = tokio::task::spawn_blocking(move || extract_pack(&pack_path))
-        .await
-        .map_err(|e| anyhow::anyhow!("extract task panicked: {e}"))??;
-
-    if extracted.is_empty() {
-        return Ok(None);
-    }
 
     // Single txn for the whole pack.  TiKV's per-txn limits are generous;
     // FDB needs to slice into smaller batches (out of scope for the PoC).
     let mut t = db
         .begin_optimistic()
         .await
-        .context("begin txn for ingest")?;
-    let result: Result<Vec<ObjectId>> = async {
-        let mut inserted_oids = Vec::with_capacity(extracted.len());
+        .context("begin txn for quarantine")?;
+    let result: Result<()> = async {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        t.put(pending_key, created_at.to_be_bytes().to_vec())
+            .await
+            .context("write pending marker")?;
         for obj in &extracted {
             t.put(
                 keys::obj(repo_id, &obj.oid),
@@ -276,7 +301,6 @@ pub(super) async fn ingest_pack(
             )
             .await
             .context("write object")?;
-            inserted_oids.push(obj.oid);
 
             for (parent_oid, pos) in &obj.parents {
                 t.put(
@@ -287,10 +311,30 @@ pub(super) async fn ingest_pack(
                 .context("write commit parent")?;
             }
         }
-        Ok(inserted_oids)
+        Ok(())
     }
     .await;
-    let inserted_oids = txn::finalize_write(&mut t, result).await?;
+    txn::finalize_write(&mut t, result).await?;
 
-    Ok(Some((metadata, inserted_oids)))
+    Ok(Some(metadata))
+}
+
+/// Delete a key in its own transaction.
+pub(super) async fn delete_key(db: &TransactionClient, key: Vec<u8>) -> Result<()> {
+    let mut t = db
+        .begin_optimistic()
+        .await
+        .context("begin txn for delete")?;
+    let result = t.delete(key).await.context("delete key");
+    txn::finalize_write(&mut t, result).await
+}
+
+fn kind_from_byte(kind: u8) -> Result<gix_object::Kind> {
+    Ok(match kind {
+        KIND_BLOB => gix_object::Kind::Blob,
+        KIND_TREE => gix_object::Kind::Tree,
+        KIND_COMMIT => gix_object::Kind::Commit,
+        KIND_TAG => gix_object::Kind::Tag,
+        other => anyhow::bail!("corrupt object kind in store: {other}"),
+    })
 }

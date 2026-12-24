@@ -217,6 +217,18 @@ Implement in dependency order:
 
 ## Phase 3 — Ingest path
 
+> **Superseded.**  The ingest/rollback trio below was replaced by the
+> push quarantine (`quarantine_pack`, `quarantine_view`,
+> `inspect_quarantine`, `promote`, `discard`): pushed objects go to the
+> `quarantine_objects` / `quarantine_parents` staging tables, auth reads
+> them through a quarantine view, and `promote` moves them into the live
+> tables in the same transaction as the ref updates.  See
+> [concurrency.md § SQL and KV backends](concurrency.md#sql-and-kv-backends)
+> and [`sql/quarantine.rs`](../mizzle/src/backend/sql/quarantine.rs).
+> The pushed pack is also now indexed with thin-pack bases resolved
+> from the live tables before decoding, which the original step 2 below
+> could not do.
+
 ### `ingest_pack`
 
 1. Read the staged pack file header; return `None` if zero objects.

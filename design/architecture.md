@@ -74,11 +74,12 @@ round-trips on every push. In those systems the complexity of auth bleeds
 into the hot path. In mizzle it is front-loaded at connection/request time,
 invisible to the library.
 
-Received pack data is first staged in a temporary local file.  A push
-rejected by `authorize_preliminary` never reaches the backend at all.
-A push rejected by `authorize_push` has its ingested pack rolled back
-and no refs move — see [Push receive flow](#push-receive-flow) for the
-exact ordering.
+A push rejected by `authorize_preliminary` is refused before any pack
+data is read.  Otherwise the pack goes into a backend-defined
+*quarantine*: readable by the auth checks, invisible to fetches, and
+referenced by no ref.  A push rejected by `authorize_push` has its
+quarantine discarded and no refs move — see
+[Push receive flow](#push-receive-flow) for the exact ordering.
 
 ### Auth — `SshAuth`
 
@@ -114,13 +115,14 @@ trait RepoAccess {
 trait StorageBackend {
     type RepoId;
     type Repo;          // per-request handle from `open`
-    type IngestedPack;  // handle for rollback on auth failure
+    type Quarantine;    // a pushed pack held until auth passes
     fn open(&self, id: &Self::RepoId) -> impl Future<Output = Result<Self::Repo>> + Send;
     fn list_refs(&self, repo: &Self::Repo) -> impl Future<…> + Send;
     // resolve_ref, update_refs, init_repo, has_object(s),
-    // compute_push_kind, build_pack, ingest_pack, inspect_ingested,
-    // rollback_ingest, reachable_excluding, tree_diff,
-    // read_commit_info, read_blob, read_object_raw …
+    // compute_push_kind, build_pack, reachable_excluding, tree_diff,
+    // read_commit_info, read_blob, read_object_raw,
+    // quarantine_pack, quarantine_view, inspect_quarantine,
+    // promote, discard …
 }
 ```
 
@@ -213,32 +215,49 @@ pkt-line encoding/decoding itself comes from `gix-packetline`.
 2. Preliminary auth (authorize_preliminary) on ref names and a cheap
    PushKind guess — can reject before any pack data is read
 
-3. Pack streamed into a temporary local file
+3. quarantine_pack — the pack stream, capped at
+   ProtocolLimits::max_pack_bytes, goes into a backend-defined quarantine
+   (oversize → `ng` for every ref, nothing stored)
 
-4. Backend ingest_pack — the pack becomes readable by the backend
-   (FS backends: indexed into objects/pack; SQL/KV: objects inserted)
-   so that the Comparison handle can walk it
+4. quarantine_view — a repository handle that sees the live objects plus
+   the quarantined ones.  inspect_quarantine extracts commit/tag
+   metadata (failure rejects the push); compute_push_kind classifies each
+   ref (Create / Delete / FastForward / ForcePush) against the view
 
-5. inspect_ingested extracts commit/tag metadata; failure rejects the
-   push.  compute_push_kind classifies each ref (Create / Delete /
-   FastForward / ForcePush)
+5. Full auth: authorize_push(PushContext, &dyn Comparison), with the
+   Comparison reading through the quarantine view.
+   On Err: discard, `ng` for every ref, no refs move
 
-6. Full auth: authorize_push(PushContext, &dyn Comparison)
-   On Err: rollback_ingest, `ng` for every ref, no refs move
+6. promote — one CAS transaction for all refs that also makes the
+   quarantined objects permanent (update_refs when the push carried no
+   objects, e.g. delete-only).  A stale ref fails the whole push: `ng`
+   for every ref, nothing moves, the quarantine is discarded
 
-7. update_refs — one CAS transaction for all refs
-
-8. post_receive() callback (CI triggers, notifications, audit log)
+7. post_receive() callback (CI triggers, notifications, audit log)
 ```
 
 Step 2 costs nothing — just a check against data already in
 `RepoAccess` — and catches obvious rejections before any pack data is
 read.
 
-Rollback after step 6 differs by backend: the filesystem backends
-unlink the pack they installed, while `SqlBackend` and `KvBackend`
-leave the inserted objects in place as unreferenced orphans.  In every
-case no ref points at a rejected push's objects.
+Each backend chooses where the quarantine lives, trading where the
+bytes are written against what promotion costs:
+
+| Backend      | Quarantine                                                  | Promote                                   | Discard                          |
+|--------------|-------------------------------------------------------------|-------------------------------------------|----------------------------------|
+| `FsGitoxide` | `objects/tmp_objdir-incoming-*/` with `info/alternates` → live store | lock + check refs, rename pack into `objects/pack`, commit refs | delete the directory |
+| `FsGitCli`   | same directory, used via `GIT_OBJECT_DIRECTORY` (git's own mechanism) | `update-ref --stdin` `prepare`, rename pack, `commit` | delete the directory |
+| `SqlBackend` | `quarantine_objects` / `quarantine_parents` rows under a quarantine id | one transaction: ref CAS, copy rows to live tables, delete staging rows | delete staging rows |
+| `KvBackend`  | objects written at their final keys, plus a `pending` marker | one transaction: ref CAS + delete marker | delete marker (objects stay as unreferenced orphans) |
+
+The KV backend writes in place because TiKV has no cheap rename: staging
+elsewhere would mean writing every pushed byte twice.  The cost is that
+a rejected push's objects remain until garbage collection (not yet
+implemented) and can be fetched by a client that already knows their
+ids.  The other backends never serve quarantined objects: fetch reads
+only the live store.
+
+---
 
 ---
 

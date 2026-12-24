@@ -131,7 +131,7 @@ Changes:
 
 Lazy signed-payload reconstruction matters: most commits in most
 pushes will never have their signatures inspected, so paying the
-gpgsig-strip + parse cost up front during `inspect_ingested` would
+gpgsig-strip + parse cost up front during `inspect_quarantine` would
 be waste.
 
 Tests:

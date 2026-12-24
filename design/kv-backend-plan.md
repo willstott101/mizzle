@@ -20,8 +20,12 @@ pack-cache extraction pre-work is done.  Not done:
   prefixes rather than tuple encoding, has no `("meta",
   "schema_version")` cell, and stores `obj` values as
   `kind(u8) ‖ raw bytes` without a length field.
-- **Rollback** — `rollback_ingest` is a no-op; `inserted_oids` is kept
-  but unused.
+- **Push quarantine** — the ingest/rollback design in Phase 3 was
+  replaced: objects are written to their final keys with a `pending`
+  marker (`0x07`), and `promote` is the ref CAS transaction plus deleting
+  the marker.  `discard` deletes only the marker, leaving the objects as
+  orphans for a future GC (see `KvQuarantine` in
+  [`kv/mod.rs`](../mizzle/src/backend/kv/mod.rs)).
 - **Progress reporting** and streaming in `build_pack` — the pack is
   built into memory.
 - **Phase 7** — KV tests are a hand-written `mod kv_tests` in
@@ -230,6 +234,8 @@ Local dev:
 ---
 
 ## Phase 3 — Ingest path
+
+> **Superseded** by the push quarantine — see the Status section above.
 
 ### `ingest_pack`
 

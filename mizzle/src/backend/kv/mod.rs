@@ -5,7 +5,7 @@
 //! design rationale and key layout.
 //!
 //! This PoC implements the "spine" — `init_repo`, `open`, refs, object CRUD,
-//! `ingest_pack`, `inspect_ingested` — and the fetch path (`build_pack`,
+//! push quarantine — and the fetch path (`build_pack`,
 //! graph traversal, `tree_diff`).  FDB-style chunking and progress reporting
 //! are out of scope.
 
@@ -45,15 +45,46 @@ pub struct KvRepo {
     repo_id: u64,
 }
 
-/// Opaque handle for an ingested pack, used for rollback on auth failure.
-pub struct KvIngestedPack {
-    /// `Mutex<Option<…>>` so `inspect_ingested(&self)` can move the metadata
-    /// out exactly once — same pattern as the SQL backend.
+/// A pushed pack whose objects are in the store but not yet accepted.
+///
+/// Unlike the filesystem and SQL backends, the KV backend writes pushed
+/// objects straight to their final keys, alongside a `pending` marker, and
+/// "promotes" by updating refs and deleting the marker in one transaction.
+/// TiKV has no cheap rename, so a separate staging keyspace would mean
+/// writing every pushed byte twice; this way a large push is written once,
+/// and accepting it costs a single small transaction.
+///
+/// The trade-off: objects of a rejected push stay in the store (unreferenced)
+/// until garbage collection, which does not exist yet.  They are never
+/// reachable from a ref, so clones and ordinary fetches do not serve them,
+/// but a client that already knows an object's id can `want` it directly.
+/// A future GC must not delete unreferenced objects while any `pending`
+/// marker for the repository is live: an in-flight push's objects are
+/// unreferenced too, and may share keys with orphans of a rejected push.
+pub struct KvQuarantine {
+    /// `Mutex<Option<…>>` so `inspect_quarantine(&self)` can move the
+    /// metadata out exactly once — same pattern as the SQL backend.
     metadata: Mutex<Option<PackMetadata>>,
-    #[allow(dead_code)] // reserved for future rollback / GC
-    inserted_oids: Vec<ObjectId>,
-    #[allow(dead_code)]
-    repo_id: u64,
+    pending_key: Vec<u8>,
+    db: TransactionClient,
+}
+
+/// A fresh 16-byte push id: wall-clock nanoseconds plus per-process random
+/// bits, so ids from different servers don't collide.
+fn new_push_id() -> [u8; 16] {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&nanos.to_be_bytes());
+    id[8..].copy_from_slice(&hasher.finish().to_be_bytes());
+    id
 }
 
 // ---------------------------------------------------------------------------
@@ -89,6 +120,12 @@ impl KvBackend {
     /// Returns the pack cache directory.  Intended for test assertions.
     pub fn pack_cache_dir(&self) -> &Path {
         &self.pack_cache_dir
+    }
+}
+
+async fn discard_inner(quarantine: KvQuarantine) {
+    if let Err(e) = objects::delete_key(&quarantine.db, quarantine.pending_key).await {
+        tracing::warn!("failed to delete pending push marker: {e:#}");
     }
 }
 
@@ -195,7 +232,7 @@ fn decode_u64(bytes: &[u8]) -> Result<u64> {
 impl StorageBackend for KvBackend {
     type RepoId = PathBuf;
     type Repo = KvRepo;
-    type IngestedPack = KvIngestedPack;
+    type Quarantine = KvQuarantine;
 
     fn open(&self, id: &PathBuf) -> impl std::future::Future<Output = Result<KvRepo>> + Send {
         let db = self.db.clone();
@@ -336,47 +373,87 @@ impl StorageBackend for KvBackend {
         async move { build_pack::build_pack(&db, id, &want, &have, &opts, &cache_dir).await }
     }
 
-    fn ingest_pack(
+    fn quarantine_pack<R>(
         &self,
         repo: &KvRepo,
-        staged_pack: &Path,
-    ) -> impl std::future::Future<Output = Result<Option<KvIngestedPack>>> + Send {
+        pack: R,
+    ) -> impl std::future::Future<Output = Result<Option<KvQuarantine>>> + Send
+    where
+        R: futures_lite::AsyncRead + Unpin + Send,
+    {
         let db = repo.db.clone();
         let id = repo.repo_id;
-        let staged = staged_pack.to_path_buf();
         async move {
-            match objects::ingest_pack(&db, id, &staged).await? {
-                Some((metadata, inserted_oids)) => Ok(Some(KvIngestedPack {
-                    metadata: Mutex::new(Some(metadata)),
-                    inserted_oids,
-                    repo_id: id,
-                })),
-                None => Ok(None),
-            }
+            let Some(staged) = crate::receive::stage_pack(pack, None).await? else {
+                return Ok(None);
+            };
+            let pending_key = keys::pending(id, &new_push_id());
+            Ok(
+                objects::quarantine_pack(&db, id, staged.path(), pending_key.clone())
+                    .await?
+                    .map(|metadata| KvQuarantine {
+                        metadata: Mutex::new(Some(metadata)),
+                        pending_key,
+                        db,
+                    }),
+            )
         }
     }
 
-    fn inspect_ingested(
+    fn quarantine_view(
         &self,
-        pack: &KvIngestedPack,
+        repo: &KvRepo,
+        _quarantine: &KvQuarantine,
+    ) -> impl std::future::Future<Output = Result<KvRepo>> + Send {
+        // The objects are already at their final keys.
+        let view = KvRepo {
+            db: repo.db.clone(),
+            repo_id: repo.repo_id,
+        };
+        async move { Ok(view) }
+    }
+
+    fn inspect_quarantine(
+        &self,
+        quarantine: &KvQuarantine,
     ) -> impl std::future::Future<Output = Result<PackMetadata>> + Send {
-        let result = pack
+        let result = quarantine
             .metadata
             .lock()
             .map_err(|_| anyhow::anyhow!("metadata mutex poisoned"))
             .and_then(|mut guard| {
                 guard
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("inspect_ingested called more than once"))
+                    .ok_or_else(|| anyhow::anyhow!("inspect_quarantine called more than once"))
             });
         async move { result }
     }
 
-    fn rollback_ingest(
+    fn promote(
         &self,
-        _pack: KvIngestedPack,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async { /* no-op: orphan objects are harmless */ }
+        repo: &KvRepo,
+        quarantine: KvQuarantine,
+        updates: &[RefUpdate],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        let owned: Vec<(ObjectId, ObjectId, String)> = updates
+            .iter()
+            .map(|u| (u.old_oid, u.new_oid, u.refname.clone()))
+            .collect();
+        let db = repo.db.clone();
+        let id = repo.repo_id;
+        async move {
+            let result =
+                refs::update_refs_and_delete(&db, id, &owned, Some(quarantine.pending_key.clone()))
+                    .await;
+            if result.is_err() {
+                discard_inner(quarantine).await;
+            }
+            result
+        }
+    }
+
+    fn discard(&self, quarantine: KvQuarantine) -> impl std::future::Future<Output = ()> + Send {
+        discard_inner(quarantine)
     }
 
     fn reachable_excluding(
