@@ -208,6 +208,62 @@ dual_backend_access_test!(oversized_pack_rejected, |backend| {
     Ok(())
 });
 
+/// The client must see the rejection reason even when the server decides long
+/// before the upload is finished.
+fn assert_large_push_rejected_with(port: u16, expected: &str) -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let (repo, _) = clone_and_commit(port, dir.path(), &incompressible(8 * 1024 * 1024))?;
+    let err = common::run_git(&repo, ["push", "origin", "main"])
+        .expect_err("push should be rejected")
+        .to_string();
+    assert!(err.contains(expected), "unexpected error: {err}");
+    Ok(())
+}
+
+dual_backend_access_test!(far_oversized_pack_reports_reason, |backend| {
+    let temprepo = common::temprepo()?;
+    let bare = temprepo.path();
+    let limits = mizzle::serve::ProtocolLimits {
+        max_pack_bytes: Some(16 * 1024),
+        ..Default::default()
+    };
+    let server = common::axum_access_server_with_limits(bare, backend, limits, |rp| Gate {
+        repo: PathBuf::from(rp.as_ref()),
+        allow: true,
+    });
+    assert_large_push_rejected_with(server.port, "pack exceeds the maximum size of 16384 bytes")?;
+    server.stop();
+    Ok(())
+});
+
+/// Rejects every push from its ref names alone, before the pack is read.
+#[derive(Clone)]
+struct PreliminaryDeny(PathBuf);
+
+impl RepoAccess for PreliminaryDeny {
+    type RepoId = PathBuf;
+    type PushContext = ();
+
+    fn repo_id(&self) -> &PathBuf {
+        &self.0
+    }
+
+    fn authorize_preliminary(&self, _refs: &[mizzle::traits::PushRef<'_>]) -> Result<(), String> {
+        Err("denied before upload".into())
+    }
+}
+
+dual_backend_access_test!(preliminary_reject_of_large_push_reports_reason, |backend| {
+    let temprepo = common::temprepo()?;
+    let bare = temprepo.path();
+    let server = common::axum_access_server_with_backend(bare, backend, |rp| {
+        PreliminaryDeny(PathBuf::from(rp.as_ref()))
+    });
+    assert_large_push_rejected_with(server.port, "denied before upload")?;
+    server.stop();
+    Ok(())
+});
+
 dual_backend_access_test!(small_pack_within_limit_accepted, |backend| {
     let temprepo = common::temprepo()?;
     let bare = temprepo.path();

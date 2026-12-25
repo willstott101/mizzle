@@ -24,6 +24,12 @@ Only two things are git-specific enough to live in mizzle:
    `DefaultBodyLimit`), but over SSH nothing else bounds a push, so SSH
    deployments should set it.
 
+   Over HTTP, a rejected push's remaining body is read and thrown away (up
+   to 64 MiB, `drain_rejected_body` in `receive.rs`) before replying.
+   Replying mid-upload closes the connection, and the client can lose the
+   rejection reason.  A client with more than that left to send may see a
+   generic "RPC failed" instead.
+
 2. **Fetch negotiation limits** — only mizzle understands the negotiation
    loop.  A generic request timeout would eventually catch a runaway
    negotiation, but coarsely.  A future `max_negotiation_rounds` setting

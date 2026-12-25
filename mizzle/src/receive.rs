@@ -70,6 +70,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitedPackReader<R> {
     }
 }
 
+/// How much of a rejected push's remaining body [`drain_rejected_body`] reads.
+const MAX_REJECTED_DRAIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read and throw away what is left of a rejected push's HTTP request body.
+///
+/// Replying while the client is still uploading makes the HTTP server close
+/// the connection, and the close can destroy the reply before the client has
+/// read it: the user sees "RPC failed" instead of the rejection reason.
+/// Nothing is buffered or stored.  Past [`MAX_REJECTED_DRAIN_BYTES`] we stop,
+/// so a client can't make us read forever; it may then miss the reason.
+pub(crate) async fn drain_rejected_body(mut body: impl AsyncRead + Unpin) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut drained = 0u64;
+    while drained < MAX_REJECTED_DRAIN_BYTES {
+        match body.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => drained += n as u64,
+        }
+    }
+}
+
 /// Streams pack data from an async reader to a temporary file, without
 /// buffering the entire pack in memory.  Returns the temp file (auto-deleted
 /// on drop), or `None` if no data was received.

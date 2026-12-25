@@ -408,14 +408,18 @@ where
     A: RepoAccess + Send + 'static,
     B: StorageBackend<RepoId = A::RepoId> + Clone,
 {
-    let (ref_updates, body) = res_try!(receive::read_receive_request(body, limits).await);
+    let (ref_updates, mut body) = res_try!(receive::read_receive_request(body, limits).await);
 
     // Preliminary auth check: refnames + old/new oid + cheap PushKind.
-    // Rejection here happens before any pack data is read.
+    // This runs before any pack data is read; on rejection the pack is only
+    // read to be thrown away.
     let preliminary_refs = build_push_refs(&ref_updates, receive::preliminary_push_kind);
     let push_ctx = match access.authorize_preliminary(&preliminary_refs) {
         Ok(c) => c,
-        Err(msg) => return report_response(spawn, reject_all(&ref_updates, &msg).report),
+        Err(msg) => {
+            receive::drain_rejected_body(&mut body).await;
+            return report_response(spawn, reject_all(&ref_updates, &msg).report);
+        }
     };
 
     // Open the repo handle once for the remainder of this request.
@@ -427,11 +431,14 @@ where
         &repo,
         &ref_updates,
         push_ctx,
-        body,
+        &mut body,
         limits,
     )
     .await;
     let outcome = res_try!(outcome);
+    if outcome.accepted.is_none() {
+        receive::drain_rejected_body(&mut body).await;
+    }
 
     let (reader, writer) = piper::pipe(4096);
     spawn(Box::pin(async move {
