@@ -12,7 +12,7 @@ use crate::backend::{ObjectKind, PackMetadata, PackObject};
 /// Inspect an ingested pack file and extract metadata for each object.
 ///
 /// `pack_path` must point to a `.pack` file with a corresponding `.idx` file
-/// alongside it (as produced by `ingest_pack`).
+/// alongside it (as produced by `quarantine_pack`).
 pub fn inspect_pack(pack_path: &Path) -> Result<PackMetadata> {
     use gix_pack::data::{decode::header::ResolvedBase, entry::Header};
 
@@ -206,8 +206,8 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Build a pack, ingest it into a fresh repo, and inspect it.
-    #[tokio::test]
+    /// Build a pack, quarantine it in a fresh repo, and inspect it.
+    #[tokio::test(flavor = "multi_thread")]
     async fn inspect_pack_extracts_commit_metadata() {
         let dir = tempdir().unwrap();
         let p = dir.path();
@@ -246,15 +246,14 @@ mod tests {
         futures_lite::future::block_on(backend.init_repo(&target)).unwrap();
         let target_repo = futures_lite::future::block_on(backend.open(&target)).unwrap();
 
-        let staged = target_dir.path().join("staged.pack");
-        std::fs::write(&staged, &pack_data).unwrap();
-
-        let written = futures_lite::future::block_on(backend.ingest_pack(&target_repo, &staged))
+        let quarantine = backend
+            .quarantine_pack(&target_repo, &pack_data[..])
+            .await
             .unwrap()
             .unwrap();
 
         // Inspect the pack.
-        let meta = futures_lite::future::block_on(backend.inspect_ingested(&written)).unwrap();
+        let meta = backend.inspect_quarantine(&quarantine).await.unwrap();
 
         // Should contain at least the commit, a tree, and a blob.
         assert!(
@@ -277,7 +276,7 @@ mod tests {
             "unsigned commit should have no signature"
         );
 
-        futures_lite::future::block_on(backend.rollback_ingest(written));
+        backend.discard(quarantine).await;
     }
 
     #[test]

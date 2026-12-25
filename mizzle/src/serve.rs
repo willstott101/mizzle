@@ -143,6 +143,257 @@ async fn existing_ref_tips<B: StorageBackend>(
     out
 }
 
+/// Outcome of [`run_push`]: everything needed to report status to the client
+/// and to run `post_receive`.
+struct PushOutcome {
+    /// One entry per ref update, in request order: `None` = ok, `Some` = ng reason.
+    report: Vec<(String, Option<String>)>,
+    /// `Some` when the refs were updated, carrying what `post_receive` needs.
+    accepted: Option<AcceptedPush>,
+}
+
+struct AcceptedPush {
+    kinds: Vec<crate::auth_types::PushKind>,
+    pack_meta: Option<PackMetadata>,
+    existing: Vec<ObjectId>,
+}
+
+fn reject_all(ref_updates: &[crate::backend::RefUpdate], msg: &str) -> PushOutcome {
+    PushOutcome {
+        report: ref_updates
+            .iter()
+            .map(|u| (u.refname.clone(), Some(msg.to_string())))
+            .collect(),
+        accepted: None,
+    }
+}
+
+/// The push pipeline after preliminary auth: quarantine the pack, classify
+/// and authorise against a view that includes the quarantined objects, then
+/// promote (or discard) the quarantine.
+///
+/// Internal failures return `Err`; anything the client should see as a
+/// rejection (auth, oversized pack, bad pack, stale ref) is an `ng` entry in
+/// the returned report.
+///
+/// Takes `access` and `push_ctx` by value and hands `access` back.  They are
+/// only borrowed inside the synchronous auth call, never across an await, so
+/// the future is `Send` without requiring them to be `Sync`.
+async fn run_push<A, B, R>(
+    access: A,
+    backend: &B,
+    repo: &B::Repo,
+    ref_updates: &[crate::backend::RefUpdate],
+    push_ctx: A::PushContext,
+    pack: R,
+    limits: &ProtocolLimits,
+) -> (A, anyhow::Result<PushOutcome>)
+where
+    A: RepoAccess,
+    B: StorageBackend<RepoId = A::RepoId>,
+    R: AsyncRead + Unpin + Send,
+{
+    let staged = match stage_push(backend, repo, ref_updates, pack, limits).await {
+        Ok(Ok(staged)) => staged,
+        Ok(Err(rejected)) => return (access, Ok(rejected)),
+        Err(e) => return (access, Err(e)),
+    };
+
+    let empty_meta = PackMetadata {
+        objects: Vec::new(),
+    };
+    let auth_result = run_comparison(
+        &access,
+        backend,
+        staged.view.as_ref().unwrap_or(repo),
+        staged.pack_meta.as_ref().unwrap_or(&empty_meta),
+        push_refs_with_kinds(ref_updates, staged.kinds.clone()),
+        staged.existing.clone(),
+        ComparisonOptions::default(),
+        |comp| access.authorize_push(&push_ctx, comp),
+    );
+
+    let result = finish_push(backend, repo, ref_updates, staged, auth_result).await;
+    (access, result)
+}
+
+/// A push that has been quarantined and classified, awaiting the auth
+/// decision.
+struct StagedPush<B: StorageBackend> {
+    quarantine: Option<B::Quarantine>,
+    /// Quarantine view; `None` when the push carried no objects.
+    view: Option<B::Repo>,
+    pack_meta: Option<PackMetadata>,
+    kinds: Vec<crate::auth_types::PushKind>,
+    existing: Vec<ObjectId>,
+}
+
+/// Quarantine the pack and classify the ref updates against the quarantine
+/// view.  `Ok(Err(outcome))` is a rejection to report to the client.
+async fn stage_push<B, R>(
+    backend: &B,
+    repo: &B::Repo,
+    ref_updates: &[crate::backend::RefUpdate],
+    pack: R,
+    limits: &ProtocolLimits,
+) -> anyhow::Result<Result<StagedPush<B>, PushOutcome>>
+where
+    B: StorageBackend,
+    R: AsyncRead + Unpin + Send,
+{
+    let pack = receive::LimitedPackReader::new(pack, limits.max_pack_bytes);
+    let quarantine = match backend.quarantine_pack(repo, pack).await {
+        Ok(q) => q,
+        Err(e) => {
+            if let Some(too_large) = receive::PackTooLarge::find(&e) {
+                return Ok(Err(reject_all(ref_updates, &too_large.to_string())));
+            }
+            return Err(e.context("quarantining pack"));
+        }
+    };
+
+    // Everything up to the auth decision reads through a view that includes
+    // the quarantined objects.
+    let mut view = None;
+    let mut pack_meta = None;
+    if let Some(q) = &quarantine {
+        match backend.quarantine_view(repo, q).await {
+            Ok(v) => view = Some(v),
+            Err(e) => {
+                discard_opt(backend, quarantine).await;
+                return Err(e.context("opening quarantine view"));
+            }
+        }
+        // If inspection fails, reject the push — proceeding without
+        // metadata could let a crafted pack bypass metadata-based checks.
+        match backend.inspect_quarantine(q).await {
+            Ok(meta) => pack_meta = Some(meta),
+            Err(e) => {
+                error!("pack inspection failed: {:#}", e);
+                drop(view);
+                discard_opt(backend, quarantine).await;
+                return Ok(Err(reject_all(
+                    ref_updates,
+                    &format!("pack inspection failed: {e:#}"),
+                )));
+            }
+        }
+    }
+
+    let read_repo = view.as_ref().unwrap_or(repo);
+    let push_refs = build_push_refs_async(ref_updates, backend, read_repo).await;
+    let existing = existing_ref_tips(backend, read_repo, &push_refs).await;
+    let kinds = push_refs.into_iter().map(|r| r.kind).collect();
+    Ok(Ok(StagedPush {
+        quarantine,
+        view,
+        pack_meta,
+        kinds,
+        existing,
+    }))
+}
+
+/// Act on the auth decision: promote (or plain ref update) on success,
+/// discard on rejection.
+async fn finish_push<B: StorageBackend>(
+    backend: &B,
+    repo: &B::Repo,
+    ref_updates: &[crate::backend::RefUpdate],
+    staged: StagedPush<B>,
+    auth_result: Result<(), String>,
+) -> anyhow::Result<PushOutcome> {
+    let StagedPush {
+        quarantine,
+        view,
+        pack_meta,
+        kinds,
+        existing,
+    } = staged;
+    drop(view);
+
+    if let Err(msg) = auth_result {
+        discard_opt(backend, quarantine).await;
+        return Ok(reject_all(ref_updates, &msg));
+    }
+
+    let updated = match quarantine {
+        Some(q) => backend.promote(repo, q, ref_updates).await,
+        None => backend.update_refs(repo, ref_updates).await,
+    };
+    if let Err(e) = updated {
+        error!("ref update failed: {:#}", e);
+        return Ok(reject_all(
+            ref_updates,
+            &format!("failed to update refs: {e:#}"),
+        ));
+    }
+
+    Ok(PushOutcome {
+        report: ref_updates
+            .iter()
+            .map(|u| (u.refname.clone(), None))
+            .collect(),
+        accepted: Some(AcceptedPush {
+            kinds,
+            pack_meta,
+            existing,
+        }),
+    })
+}
+
+/// Pair each ref update with an already-computed push kind.
+fn push_refs_with_kinds(
+    ref_updates: &[crate::backend::RefUpdate],
+    kinds: Vec<crate::auth_types::PushKind>,
+) -> Vec<PushRef<'_>> {
+    ref_updates
+        .iter()
+        .zip(kinds)
+        .map(|(u, kind)| PushRef {
+            refname: &u.refname,
+            kind,
+            old_oid: u.old_oid,
+            new_oid: u.new_oid,
+        })
+        .collect()
+}
+
+async fn discard_opt<B: StorageBackend>(backend: &B, quarantine: Option<B::Quarantine>) {
+    if let Some(q) = quarantine {
+        backend.discard(q).await;
+    }
+}
+
+/// Build the `post_receive` future for an accepted push, against the live
+/// repository.  Not `async` itself: the returned future is `'static`, so
+/// callers don't hold `&A` across an await.
+fn post_receive<A, B>(
+    access: &A,
+    backend: &B,
+    repo: &B::Repo,
+    ref_updates: &[crate::backend::RefUpdate],
+    accepted: AcceptedPush,
+) -> crate::traits::PostReceiveFut
+where
+    A: RepoAccess,
+    B: StorageBackend,
+{
+    let push_refs = push_refs_with_kinds(ref_updates, accepted.kinds);
+    let empty_meta = PackMetadata {
+        objects: Vec::new(),
+    };
+    run_comparison(
+        access,
+        backend,
+        repo,
+        accepted.pack_meta.as_ref().unwrap_or(&empty_meta),
+        push_refs,
+        accepted.existing,
+        ComparisonOptions::default(),
+        |comp| access.post_receive(comp),
+    )
+}
+
 /// Shared receive-pack POST response (protocol-version-agnostic).
 async fn recv_pack_post<T, A, B>(
     spawn: impl Fn(SpawnFut),
@@ -153,148 +404,55 @@ async fn recv_pack_post<T, A, B>(
     body: T,
 ) -> GitResponse
 where
-    T: AsyncRead + Unpin,
+    T: AsyncRead + Unpin + Send,
     A: RepoAccess + Send + 'static,
     B: StorageBackend<RepoId = A::RepoId> + Clone,
 {
-    let (ref_updates, body) = res_try!(receive::read_receive_request(body, limits).await);
+    let (ref_updates, mut body) = res_try!(receive::read_receive_request(body, limits).await);
 
     // Preliminary auth check: refnames + old/new oid + cheap PushKind.
+    // This runs before any pack data is read; on rejection the pack is only
+    // read to be thrown away.
     let preliminary_refs = build_push_refs(&ref_updates, receive::preliminary_push_kind);
     let push_ctx = match access.authorize_preliminary(&preliminary_refs) {
         Ok(c) => c,
-        Err(msg) => return reject_response(spawn, ref_updates, msg),
+        Err(msg) => {
+            receive::drain_rejected_body(&mut body).await;
+            return report_response(spawn, reject_all(&ref_updates, &msg).report);
+        }
     };
 
     // Open the repo handle once for the remainder of this request.
     let repo = res_try!(backend.open(&repo_id).await);
 
-    // Stage pack data to a temp file (streamed, not buffered in memory).
-    let staged = res_try!(receive::stage_pack(body, None).await);
-    let written_pack = if let Some(ref staged) = staged {
-        res_try!(backend.ingest_pack(&repo, staged.path()).await)
-    } else {
-        None
-    };
-
-    // Inspect the ingested pack for auth metadata.  If inspection fails,
-    // reject the push — proceeding without metadata could let a crafted
-    // pack bypass metadata-based auth checks.
-    let pack_meta: Option<PackMetadata> = if let Some(ref pack) = written_pack {
-        match backend.inspect_ingested(pack).await {
-            Ok(meta) => Some(meta),
-            Err(e) => {
-                error!("pack inspection failed: {:#}", e);
-                if let Some(pack) = written_pack {
-                    backend.rollback_ingest(pack).await;
-                }
-                return reject_response(
-                    spawn,
-                    ref_updates,
-                    format!("pack inspection failed: {e:#}"),
-                );
-            }
-        }
-    } else {
-        None
-    };
-
-    let push_refs = build_push_refs_async(&ref_updates, &backend, &repo).await;
-    let existing = existing_ref_tips(&backend, &repo, &push_refs).await;
-    let empty_meta = PackMetadata {
-        objects: Vec::new(),
-    };
-    let pack_ref = pack_meta.as_ref().unwrap_or(&empty_meta);
-
-    let auth_result = run_comparison(
-        &access,
+    let (access, outcome) = run_push(
+        access,
         &backend,
         &repo,
-        pack_ref,
-        push_refs.clone(),
-        existing.clone(),
-        ComparisonOptions::default(),
-        |comp| access.authorize_push(&push_ctx, comp),
-    );
-
-    let rejected: Vec<(String, String)> = match auth_result {
-        Err(msg) => {
-            if let Some(pack) = written_pack {
-                backend.rollback_ingest(pack).await;
-            }
-            ref_updates
-                .iter()
-                .map(|u| (u.refname.clone(), msg.clone()))
-                .collect()
-        }
-        Ok(()) => Vec::new(),
-    };
+        &ref_updates,
+        push_ctx,
+        &mut body,
+        limits,
+    )
+    .await;
+    let outcome = res_try!(outcome);
+    if outcome.accepted.is_none() {
+        receive::drain_rejected_body(&mut body).await;
+    }
 
     let (reader, writer) = piper::pipe(4096);
-
-    if !rejected.is_empty() {
-        spawn(Box::pin(async move {
-            let mut w = writer;
-            let result: anyhow::Result<()> = async {
-                text_to_write(b"unpack ok", &mut w).await?;
-                for (refname, msg) in rejected {
-                    let line = format!("ng {} {}", refname, msg);
-                    text_to_write(line.as_bytes(), &mut w).await?;
-                }
-                flush_to_write(&mut w).await?;
-                Ok(())
-            }
-            .await;
-            if let Err(e) = result {
-                error!("auth rejection write error: {:#}", e);
-            }
-        }));
-    } else {
-        let owned_kinds: Vec<(String, crate::auth_types::PushKind)> = push_refs
-            .iter()
-            .map(|pr| (pr.refname.to_string(), pr.kind.clone()))
-            .collect();
-        let owned_old_new: Vec<(ObjectId, ObjectId)> = push_refs
-            .iter()
-            .map(|pr| (pr.old_oid, pr.new_oid))
-            .collect();
-        let pack_meta_owned = pack_meta;
-        let existing_owned = existing;
-        let b = backend.clone();
-        spawn(Box::pin(async move {
-            let mut w = writer;
-            match receive::update_refs_and_report(&b, &repo, &ref_updates, &mut w).await {
-                Ok(()) => {
-                    let post_refs: Vec<PushRef<'_>> = owned_kinds
-                        .iter()
-                        .zip(owned_old_new.iter())
-                        .map(|((name, kind), (old, new))| PushRef {
-                            refname: name.as_str(),
-                            kind: kind.clone(),
-                            old_oid: *old,
-                            new_oid: *new,
-                        })
-                        .collect();
-                    let empty = PackMetadata {
-                        objects: Vec::new(),
-                    };
-                    let pack_ref = pack_meta_owned.as_ref().unwrap_or(&empty);
-                    run_comparison(
-                        &access,
-                        &b,
-                        &repo,
-                        pack_ref,
-                        post_refs,
-                        existing_owned,
-                        ComparisonOptions::default(),
-                        |comp| access.post_receive(comp),
-                    )
-                    .await;
-                }
-                Err(e) => error!("update_refs_and_report error: {:#}", e),
-            }
-        }));
-    }
+    spawn(Box::pin(async move {
+        let mut w = writer;
+        if let Err(e) = receive::write_report(&outcome.report, &mut w).await {
+            error!("receive-pack report write error: {:#}", e);
+        }
+        drop(w);
+        if let Some(accepted) = outcome.accepted {
+            // Build the future first so `&access` isn't held across the await.
+            let fut = post_receive(&access, &backend, &repo, &ref_updates, accepted);
+            fut.await;
+        }
+    }));
 
     GitResponse {
         status_code: 200,
@@ -304,25 +462,11 @@ where
     }
 }
 
-fn reject_response(
-    spawn: impl Fn(SpawnFut),
-    ref_updates: Vec<crate::backend::RefUpdate>,
-    msg: String,
-) -> GitResponse {
+fn report_response(spawn: impl Fn(SpawnFut), report: Vec<(String, Option<String>)>) -> GitResponse {
     let (reader, writer) = piper::pipe(4096);
     spawn(Box::pin(async move {
         let mut w = writer;
-        let result: anyhow::Result<()> = async {
-            text_to_write(b"unpack ok", &mut w).await?;
-            for update in &ref_updates {
-                let line = format!("ng {} {}", update.refname, msg);
-                text_to_write(line.as_bytes(), &mut w).await?;
-            }
-            flush_to_write(&mut w).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
+        if let Err(e) = receive::write_report(&report, &mut w).await {
             error!("rejection write error: {:#}", e);
         }
     }));
@@ -392,7 +536,7 @@ pub async fn serve_git_protocol_1<T, A, B, S>(
     body: T,
 ) -> GitResponse
 where
-    T: AsyncRead + Unpin,
+    T: AsyncRead + Unpin + Send,
     A: RepoAccess + Send + 'static,
     B: StorageBackend<RepoId = A::RepoId> + Clone,
     S: Fn(SpawnFut),
@@ -500,7 +644,7 @@ pub async fn serve_git_protocol_2<T, A, B, S>(
     body: T,
 ) -> GitResponse
 where
-    T: AsyncRead + Unpin,
+    T: AsyncRead + Unpin + Send,
     A: RepoAccess + Send + 'static,
     B: StorageBackend<RepoId = A::RepoId> + Clone,
     S: Fn(SpawnFut),
@@ -732,7 +876,7 @@ pub async fn serve_receive_pack<R, W, A, B>(
     limits: &ProtocolLimits,
 ) -> anyhow::Result<()>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin,
     A: RepoAccess + Send + 'static,
     B: StorageBackend<RepoId = A::RepoId>,
@@ -754,101 +898,53 @@ where
     // Read the ref update commands (the reader is left positioned at the pack).
     let (ref_updates, reader) = receive::read_receive_request(reader, limits).await?;
 
-    // Preliminary auth check.
+    // Preliminary auth check, before any pack data is read.
     let preliminary_refs = build_push_refs(&ref_updates, receive::preliminary_push_kind);
     let push_ctx = match access.authorize_preliminary(&preliminary_refs) {
         Ok(c) => c,
         Err(msg) => {
-            text_to_write(b"unpack ok", &mut *writer).await?;
-            for update in &ref_updates {
-                let line = format!("ng {} {}", update.refname, msg);
-                text_to_write(line.as_bytes(), &mut *writer).await?;
-            }
-            flush_to_write(&mut *writer).await?;
+            receive::write_report(&reject_all(&ref_updates, &msg).report, writer).await?;
             return Ok(());
         }
     };
 
-    // Stage pack data to a temp file (streamed, not buffered in memory).
-    let staged = receive::stage_pack(reader, None).await?;
-    let written_pack = if let Some(ref staged) = staged {
-        backend.ingest_pack(&repo, staged.path()).await?
-    } else {
-        None
-    };
-
-    // Inspect the ingested pack for auth metadata.  If inspection fails,
-    // reject the push rather than proceeding without metadata.
-    let pack_meta: Option<PackMetadata> = if let Some(ref pack) = written_pack {
-        match backend.inspect_ingested(pack).await {
-            Ok(meta) => Some(meta),
-            Err(e) => {
-                error!("pack inspection failed: {:#}", e);
-                if let Some(pack) = written_pack {
-                    backend.rollback_ingest(pack).await;
-                }
-                let msg = format!("pack inspection failed: {e:#}");
-                text_to_write(b"unpack ok", &mut *writer).await?;
-                for update in &ref_updates {
-                    let line = format!("ng {} {}", update.refname, msg);
-                    text_to_write(line.as_bytes(), &mut *writer).await?;
-                }
-                flush_to_write(&mut *writer).await?;
-                return Ok(());
-            }
-        }
-    } else {
-        None
-    };
-
-    let push_refs = build_push_refs_async(&ref_updates, backend, &repo).await;
-    let existing = existing_ref_tips(backend, &repo, &push_refs).await;
-    let empty_meta = PackMetadata {
-        objects: Vec::new(),
-    };
-    let pack_ref = pack_meta.as_ref().unwrap_or(&empty_meta);
-
-    let auth_result = run_comparison(
-        &access,
+    let (access, outcome) = run_push(
+        access,
         backend,
         &repo,
-        pack_ref,
-        push_refs.clone(),
-        existing.clone(),
-        ComparisonOptions::default(),
-        |comp| access.authorize_push(&push_ctx, comp),
-    );
-
-    if let Err(msg) = auth_result {
-        if let Some(pack) = written_pack {
-            backend.rollback_ingest(pack).await;
-        }
-        text_to_write(b"unpack ok", &mut *writer).await?;
-        for update in &ref_updates {
-            let line = format!("ng {} {}", update.refname, msg);
-            text_to_write(line.as_bytes(), &mut *writer).await?;
-        }
-        flush_to_write(&mut *writer).await?;
-        return Ok(());
-    }
-
-    receive::update_refs_and_report(backend, &repo, &ref_updates, writer).await?;
-
-    // post_receive uses a fresh Comparison (the moved push_refs were
-    // consumed by run_comparison above; rebuild from the same data).
-    let post_refs = build_push_refs_async(&ref_updates, backend, &repo).await;
-    let pack_ref2 = pack_meta.as_ref().unwrap_or(&empty_meta);
-    run_comparison(
-        &access,
-        backend,
-        &repo,
-        pack_ref2,
-        post_refs,
-        existing,
-        ComparisonOptions::default(),
-        |comp| access.post_receive(comp),
+        &ref_updates,
+        push_ctx,
+        reader,
+        limits,
     )
     .await;
+    let outcome = outcome?;
+    receive::write_report(&outcome.report, writer).await?;
+    if let Some(accepted) = outcome.accepted {
+        let fut = post_receive(&access, backend, &repo, &ref_updates, accepted);
+        fut.await;
+    }
 
     Ok(())
+}
+
+/// Compile-time check: the receive-pack future is `Send` for any `Send`
+/// `RepoAccess`, so transports can `tokio::spawn` it.  (The SSH transport
+/// does; it sits behind a feature that is not always built.)
+#[allow(dead_code)]
+fn assert_serve_receive_pack_is_send<R, W, A, B>(
+    access: A,
+    backend: &B,
+    reader: R,
+    writer: &mut W,
+    limits: &ProtocolLimits,
+) where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    A: RepoAccess + Send + 'static,
+    B: StorageBackend<RepoId = A::RepoId>,
+{
+    fn is_send<T: Send>(_: &T) {}
+    let fut = serve_receive_pack(access, backend, reader, writer, limits);
+    is_send(&fut);
 }

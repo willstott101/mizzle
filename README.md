@@ -68,7 +68,7 @@ The filesystem backend has two implementations, both shipping with mizzle, prima
 
 For most users these are interchangeable — both serve bare repos on a local or networked filesystem. Having both makes it easy to catch divergence and to benchmark pack indexing and ref update performance between the two.
 
-Note: on push, the received pack is ingested into the repository *before* `authorize_push` runs, so the backend can classify each ref (fast-forward vs. force-push) and walk the new commits. If auth rejects the push, the pack is removed again and no refs move. Pack metadata extraction for auth (commit/tag parsing) is shared gitoxide code, but each backend does its own classification — `FsGitCli` uses `git merge-base`.
+Note: on push, the received pack goes into a backend-defined *quarantine* before `authorize_push` runs, so the backend can classify each ref (fast-forward vs. force-push) and auth can walk the new commits, while fetches never see it. If auth accepts, the quarantine is promoted together with the ref updates in one compare-and-swap step; if it rejects, the quarantine is discarded and no refs move. `ProtocolLimits::max_pack_bytes` caps the size of a push. Pack metadata extraction for auth (commit/tag parsing) is shared gitoxide code, but each backend does its own classification — `FsGitCli` uses `git merge-base`.
 
 ## Notes on the git protocol spec
 

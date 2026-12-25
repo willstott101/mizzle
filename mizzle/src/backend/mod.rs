@@ -9,14 +9,17 @@ pub mod fs_gitoxide;
 #[cfg(feature = "tikv")]
 pub mod kv;
 pub mod pack_cache;
+pub(crate) mod pack_file;
+#[cfg(test)]
+pub(crate) mod quarantine_tests;
 #[cfg(feature = "sql")]
 pub mod sql;
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::mpsc;
 
 use anyhow::Result;
+use futures_lite::AsyncRead;
 use gix::ObjectId;
 
 use crate::auth_types::{CommitInfo, RefDiff};
@@ -159,8 +162,9 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// to all subsequent methods within the same request.
     type Repo: Send + Sync;
 
-    /// Opaque handle for an ingested pack, used for rollback on auth failure.
-    type IngestedPack: Send;
+    /// Backend-defined holding area for a pushed pack that has not passed
+    /// auth yet.  See [`quarantine_pack`](StorageBackend::quarantine_pack).
+    type Quarantine: Send + Sync;
 
     /// Open a repository, returning a reusable handle.
     fn open(&self, id: &Self::RepoId) -> impl Future<Output = Result<Self::Repo>> + Send;
@@ -259,23 +263,65 @@ pub trait StorageBackend: Send + Sync + 'static {
         opts: &PackOptions,
     ) -> impl Future<Output = Result<PackOutput>> + Send;
 
-    /// Index a staged pack file into the repository's object store.
-    /// Returns `None` if the pack contained no objects.
-    fn ingest_pack(
+    /// Accept a pushed pack into quarantine.
+    ///
+    /// `pack` is the raw pack stream from the client, already wrapped in the
+    /// [`ProtocolLimits::max_pack_bytes`](crate::serve::ProtocolLimits) cap.
+    /// The backend decides where the data lands — a temporary directory, a
+    /// staging table, or its final location plus a pending marker — as long
+    /// as the following hold until [`promote`](StorageBackend::promote):
+    ///
+    /// - No ref points at the quarantined objects.
+    /// - [`quarantine_view`](StorageBackend::quarantine_view) can read them.
+    /// - [`discard`](StorageBackend::discard) leaves the repository as if the
+    ///   push never happened, apart from unreferenced objects the backend
+    ///   documents as left for garbage collection.
+    ///
+    /// Backends that need a local file to index can use
+    /// [`stage_pack`](crate::receive::stage_pack).  Returns `None` when the
+    /// pack contains no objects (e.g. a delete-only push).
+    fn quarantine_pack<R>(
         &self,
         repo: &Self::Repo,
-        staged_pack: &Path,
-    ) -> impl Future<Output = Result<Option<Self::IngestedPack>>> + Send;
+        pack: R,
+    ) -> impl Future<Output = Result<Option<Self::Quarantine>>> + Send
+    where
+        R: AsyncRead + Unpin + Send;
 
-    /// Inspect an ingested pack and extract metadata (object types, commit
-    /// signatures, etc.) for auth decisions.
-    fn inspect_ingested(
+    /// Return a repository handle that sees the live repository *plus* the
+    /// quarantined objects.  Push classification and every
+    /// [`Comparison`](crate::auth::Comparison) accessor run against this
+    /// handle, so the read methods need no quarantine awareness of their own.
+    fn quarantine_view(
         &self,
-        pack: &Self::IngestedPack,
+        repo: &Self::Repo,
+        quarantine: &Self::Quarantine,
+    ) -> impl Future<Output = Result<Self::Repo>> + Send;
+
+    /// Extract metadata (object kinds, commit and tag headers) from the
+    /// quarantined pack for auth decisions.
+    fn inspect_quarantine(
+        &self,
+        quarantine: &Self::Quarantine,
     ) -> impl Future<Output = Result<PackMetadata>> + Send;
 
-    /// Roll back a previously ingested pack (e.g. on auth failure).
-    fn rollback_ingest(&self, pack: Self::IngestedPack) -> impl Future<Output = ()> + Send;
+    /// Auth passed: make the quarantined objects permanent and apply
+    /// `updates` with the same all-or-nothing compare-and-swap rules as
+    /// [`update_refs`](StorageBackend::update_refs).
+    ///
+    /// If this returns an error, no ref has moved and the backend has
+    /// already disposed of the quarantine (as [`discard`] would).
+    ///
+    /// [`discard`]: StorageBackend::discard
+    fn promote(
+        &self,
+        repo: &Self::Repo,
+        quarantine: Self::Quarantine,
+        updates: &[RefUpdate],
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Auth failed or the push was abandoned: dispose of the quarantine.
+    fn discard(&self, quarantine: Self::Quarantine) -> impl Future<Output = ()> + Send;
 
     /// Walk commits reachable from `from`, stopping at any commit reachable
     /// from `excluding`.  Returns oids in parent-first topological order.

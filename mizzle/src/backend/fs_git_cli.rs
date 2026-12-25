@@ -32,12 +32,31 @@ pub struct FsGitCli;
 /// backend, but the type satisfies the [`StorageBackend::Repo`] contract.
 pub struct FsGitCliRepo {
     path: PathBuf,
+    /// Set on a [`quarantine_view`](StorageBackend::quarantine_view): the
+    /// absolute path of the quarantine object directory.
+    quarantine: Option<PathBuf>,
 }
 
-/// Pack and index files written by [`FsGitCli::ingest_pack`].
-pub struct CliWrittenPack {
+/// A pushed pack held outside the live object store until auth passes.
+///
+/// Same layout as [`FsQuarantine`](super::fs_gitoxide::FsQuarantine): a
+/// temporary object directory inside `objects/` whose `info/alternates`
+/// points at the live store.  `git` sees it through `GIT_OBJECT_DIRECTORY`,
+/// the mechanism git's own receive-pack quarantine uses.
+pub struct CliQuarantine {
+    dir: tempfile::TempDir,
+    /// Canonical path of `dir`, for `GIT_OBJECT_DIRECTORY`.
+    objects: PathBuf,
     pack: PathBuf,
-    index: PathBuf,
+}
+
+impl CliQuarantine {
+    fn view(&self, repo: &FsGitCliRepo) -> FsGitCliRepo {
+        FsGitCliRepo {
+            path: repo.path.clone(),
+            quarantine: Some(self.objects.clone()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -46,24 +65,29 @@ pub struct CliWrittenPack {
 
 /// Build a `Command` for `git` targeting `repo_path`, with interactive
 /// prompts and pager disabled.
-fn git_cmd(repo_path: &Path) -> Command {
+fn git_cmd(repo: &FsGitCliRepo) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(repo_path)
+    cmd.current_dir(&repo.path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(quarantine) = &repo.quarantine {
+        // Read objects from the quarantine first; its info/alternates chains
+        // back to the live store.
+        cmd.env("GIT_OBJECT_DIRECTORY", quarantine);
+    }
     cmd
 }
 
 /// Run a `git` command and return stdout as a trimmed string.
 /// Returns an error on non-zero exit.
-fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
-    let output = git_cmd(repo_path)
+fn run_git(repo: &FsGitCliRepo, args: &[&str]) -> Result<String> {
+    let output = git_cmd(repo)
         .args(args)
         .output()
-        .with_context(|| format!("spawning git {:?} in {}", args, repo_path.display()))?;
+        .with_context(|| format!("spawning git {:?} in {}", args, repo.path.display()))?;
     if !output.status.success() {
         anyhow::bail!(
             "git {:?} failed (status {}):\n{}",
@@ -73,6 +97,47 @@ fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Index the pack at `staged_pack` with `git index-pack --stdin --fix-thin`
+/// into `view`'s quarantine object directory.  Returns the `.pack` path, or
+/// `None` if the pack contains no objects.
+fn index_pack_in(view: &FsGitCliRepo, staged_pack: &Path) -> Result<Option<PathBuf>> {
+    let objects = view
+        .quarantine
+        .as_ref()
+        .context("index_pack_in needs a quarantine view")?;
+
+    // Check the object count in the pack header.
+    let mut file = std::fs::File::open(staged_pack).context("opening staged pack")?;
+    let mut header = [0u8; 12];
+    let n = file.read(&mut header).context("reading pack header")?;
+    if mizzle_proto::receive::pack_object_count(&header[..n]).unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    drop(file);
+
+    // With GIT_OBJECT_DIRECTORY set, index-pack --stdin writes
+    // pack-<hash>.{pack,idx} into the quarantine's pack/ and resolves
+    // thin-pack bases through its alternates.  It prints "pack\t<hash>".
+    let output = git_cmd(view)
+        .args(["index-pack", "--stdin", "--index-version=2", "--fix-thin"])
+        .stdin(std::fs::File::open(staged_pack)?)
+        .output()
+        .context("running git index-pack")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git index-pack failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let hash = raw
+        .trim()
+        .split('\t')
+        .last()
+        .context("no hash in index-pack output")?;
+    Ok(Some(objects.join("pack").join(format!("pack-{hash}.pack"))))
 }
 
 // ---------------------------------------------------------------------------
@@ -151,10 +216,13 @@ fn spawn_stderr_progress(
 impl StorageBackend for FsGitCli {
     type RepoId = PathBuf;
     type Repo = FsGitCliRepo;
-    type IngestedPack = CliWrittenPack;
+    type Quarantine = CliQuarantine;
 
     fn open(&self, id: &PathBuf) -> impl std::future::Future<Output = Result<FsGitCliRepo>> + Send {
-        let result = Ok(FsGitCliRepo { path: id.clone() });
+        let result = Ok(FsGitCliRepo {
+            path: id.clone(),
+            quarantine: None,
+        });
         async move { result }
     }
 
@@ -230,20 +298,51 @@ impl StorageBackend for FsGitCli {
         async move { result }
     }
 
-    fn ingest_pack(
+    fn quarantine_pack<R>(
         &self,
         repo: &FsGitCliRepo,
-        staged_pack: &Path,
-    ) -> impl std::future::Future<Output = Result<Option<CliWrittenPack>>> + Send {
-        let result = self.ingest_pack_sync(repo, staged_pack);
-        async move { result }
+        pack: R,
+    ) -> impl std::future::Future<Output = Result<Option<CliQuarantine>>> + Send
+    where
+        R: futures_lite::AsyncRead + Unpin + Send,
+    {
+        let path = repo.path.clone();
+        async move {
+            let dir = super::fs_gitoxide::create_quarantine_dir(&path.join("objects"))?;
+            let objects = dir
+                .path()
+                .canonicalize()
+                .context("resolving quarantine dir")?;
+            let Some(staged) = crate::receive::stage_pack(pack, Some(dir.path())).await? else {
+                return Ok(None);
+            };
+            let view = FsGitCliRepo {
+                path,
+                quarantine: Some(objects.clone()),
+            };
+            tokio::task::spawn_blocking(move || {
+                let pack = index_pack_in(&view, staged.path())?;
+                Ok(pack.map(|pack| CliQuarantine { dir, objects, pack }))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("quarantine task panicked: {e}"))?
+        }
     }
 
-    fn inspect_ingested(
+    fn quarantine_view(
         &self,
-        pack: &CliWrittenPack,
+        repo: &FsGitCliRepo,
+        quarantine: &CliQuarantine,
+    ) -> impl std::future::Future<Output = Result<FsGitCliRepo>> + Send {
+        let view = quarantine.view(repo);
+        async move { Ok(view) }
+    }
+
+    fn inspect_quarantine(
+        &self,
+        quarantine: &CliQuarantine,
     ) -> impl std::future::Future<Output = Result<PackMetadata>> + Send {
-        let pack_path = pack.pack.clone();
+        let pack_path = quarantine.pack.clone();
         async move {
             tokio::task::spawn_blocking(move || crate::inspect::inspect_pack(&pack_path))
                 .await
@@ -251,16 +350,27 @@ impl StorageBackend for FsGitCli {
         }
     }
 
-    fn rollback_ingest(
+    fn promote(
         &self,
-        pack: CliWrittenPack,
-    ) -> impl std::future::Future<Output = ()> + Send {
+        repo: &FsGitCliRepo,
+        quarantine: CliQuarantine,
+        updates: &[RefUpdate],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        // update-ref checks that new values exist, so it runs against the
+        // quarantine view.  Refs are locked and checked (prepare), the pack
+        // is moved into the live store, then the transaction commits.
+        let view = quarantine.view(repo);
+        let pack_dir = repo.path.join("objects").join("pack");
+        let result = self.with_ref_transaction(&view, updates, || {
+            super::fs_gitoxide::migrate_pack_dir(&quarantine.dir.path().join("pack"), &pack_dir)
+        });
+        drop(quarantine);
+        async move { result }
+    }
+
+    fn discard(&self, quarantine: CliQuarantine) -> impl std::future::Future<Output = ()> + Send {
         async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_file(&pack.index);
-                let _ = std::fs::remove_file(&pack.pack);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || drop(quarantine)).await;
         }
     }
 
@@ -343,14 +453,13 @@ impl FsGitCli {
     }
 
     fn list_refs_sync(&self, repo: &FsGitCliRepo) -> Result<RefsSnapshot> {
-        let repo_path = &repo.path;
         // HEAD
-        let head = match run_git(repo_path, &["symbolic-ref", "HEAD"]) {
+        let head = match run_git(repo, &["symbolic-ref", "HEAD"]) {
             Ok(symref_target) => {
                 // Resolve HEAD to an OID.  On an unborn branch `git rev-parse
                 // HEAD` exits 0 but prints the literal string "HEAD" — treat
                 // that (and any other non-hex output) as unborn.
-                match run_git(repo_path, &["rev-parse", "HEAD"]) {
+                match run_git(repo, &["rev-parse", "HEAD"]) {
                     Ok(hex) => ObjectId::from_hex(hex.as_bytes()).ok().map(|oid| HeadInfo {
                         oid,
                         symref_target: Some(symref_target),
@@ -360,7 +469,7 @@ impl FsGitCli {
             }
             Err(_) => {
                 // Detached HEAD or unborn
-                match run_git(repo_path, &["rev-parse", "HEAD"]) {
+                match run_git(repo, &["rev-parse", "HEAD"]) {
                     Ok(hex) => ObjectId::from_hex(hex.as_bytes()).ok().map(|oid| HeadInfo {
                         oid,
                         symref_target: None,
@@ -372,7 +481,7 @@ impl FsGitCli {
 
         // All refs
         let format = "%(objectname) %(refname) %(symref) %(*objectname)";
-        let output = run_git(repo_path, &["for-each-ref", &format!("--format={format}")])?;
+        let output = run_git(repo, &["for-each-ref", &format!("--format={format}")])?;
 
         let mut refs = Vec::new();
         for line in output.lines() {
@@ -423,9 +532,8 @@ impl FsGitCli {
     }
 
     fn resolve_ref_sync(&self, repo: &FsGitCliRepo, refname: &str) -> Result<Option<ObjectId>> {
-        let repo_path = &repo.path;
         let arg = format!("{refname}^{{}}");
-        match run_git(repo_path, &["rev-parse", "--verify", &arg]) {
+        match run_git(repo, &["rev-parse", "--verify", &arg]) {
             Ok(hex) => {
                 let oid = ObjectId::from_hex(hex.as_bytes()).context("parsing resolved oid")?;
                 Ok(Some(oid))
@@ -435,7 +543,7 @@ impl FsGitCli {
     }
 
     fn has_object_sync(&self, repo: &FsGitCliRepo, oid: &ObjectId) -> Result<bool> {
-        let status = git_cmd(&repo.path)
+        let status = git_cmd(repo)
             .args(["cat-file", "-e", &oid.to_hex().to_string()])
             .status()
             .context("spawning git cat-file -e")?;
@@ -447,7 +555,7 @@ impl FsGitCli {
             return Ok(Vec::new());
         }
 
-        let mut child = git_cmd(&repo.path)
+        let mut child = git_cmd(repo)
             .args(["cat-file", "--batch-check"])
             .stdin(Stdio::piped())
             .spawn()
@@ -483,7 +591,7 @@ impl FsGitCli {
             return PushKind::Delete;
         }
 
-        let status = git_cmd(&repo.path)
+        let status = git_cmd(repo)
             .args([
                 "merge-base",
                 "--is-ancestor",
@@ -499,52 +607,87 @@ impl FsGitCli {
     }
 
     fn update_refs_sync(&self, repo: &FsGitCliRepo, updates: &[RefUpdate]) -> Result<()> {
+        self.with_ref_transaction(repo, updates, || Ok(()))
+    }
+
+    /// Apply `updates` as one `git update-ref --stdin` transaction, running
+    /// `between` after every ref is locked and its old value checked
+    /// (`prepare`) but before anything is written (`commit`).  If `between`
+    /// fails the transaction is aborted and no ref moves.
+    fn with_ref_transaction(
+        &self,
+        repo: &FsGitCliRepo,
+        updates: &[RefUpdate],
+        between: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use std::io::BufRead;
+
         if updates.is_empty() {
-            return Ok(());
+            return between();
         }
 
-        let mut child = git_cmd(&repo.path)
+        let mut child = git_cmd(repo)
             .args(["update-ref", "--stdin"])
             .stdin(Stdio::piped())
             .spawn()
             .context("spawning git update-ref --stdin")?;
+        let mut stdin = child.stdin.take().context("update-ref stdin")?;
+        let mut stdout = io::BufReader::new(child.stdout.take().context("update-ref stdout")?);
 
-        let mut stdin = child.stdin.take().unwrap();
+        let mut script = String::from("start\n");
         for update in updates {
-            if update.new_oid.is_null() {
-                writeln!(
-                    stdin,
-                    "delete {} {}",
-                    update.refname,
-                    update.old_oid.to_hex()
-                )?;
+            let line = if update.new_oid.is_null() {
+                format!("delete {} {}\n", update.refname, update.old_oid.to_hex())
             } else if update.old_oid.is_null() {
-                writeln!(
-                    stdin,
-                    "create {} {}",
-                    update.refname,
-                    update.new_oid.to_hex()
-                )?;
+                format!("create {} {}\n", update.refname, update.new_oid.to_hex())
             } else {
-                writeln!(
-                    stdin,
-                    "update {} {} {}",
+                format!(
+                    "update {} {} {}\n",
                     update.refname,
                     update.new_oid.to_hex(),
                     update.old_oid.to_hex()
-                )?;
+                )
+            };
+            script.push_str(&line);
+        }
+        script.push_str("prepare\n");
+        stdin.write_all(script.as_bytes())?;
+        stdin.flush()?;
+
+        // Expect "start: ok" then "prepare: ok".  On a failed prepare (stale
+        // old value, lock held) git exits and stdout hits EOF early.
+        let mut prepared = true;
+        for expected in ["start: ok", "prepare: ok"] {
+            let mut line = String::new();
+            if stdout.read_line(&mut line)? == 0 || line.trim_end() != expected {
+                prepared = false;
+                break;
             }
         }
-        drop(stdin);
 
-        let output = child.wait_with_output().context("waiting for update-ref")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "git update-ref failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let finish = |child: std::process::Child, stdin: std::process::ChildStdin| {
+            drop(stdin);
+            let output = child.wait_with_output().context("waiting for update-ref")?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "git update-ref failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        };
+
+        if !prepared {
+            finish(child, stdin)?;
+            anyhow::bail!("git update-ref did not prepare the transaction");
         }
-        Ok(())
+        if let Err(e) = between() {
+            let _ = stdin.write_all(b"abort\n");
+            let _ = finish(child, stdin);
+            return Err(e);
+        }
+        stdin.write_all(b"commit\n")?;
+        finish(child, stdin)
     }
 
     fn build_pack_sync(
@@ -554,9 +697,8 @@ impl FsGitCli {
         have: &[ObjectId],
         opts: &PackOptions,
     ) -> Result<PackOutput> {
-        let repo_path = &repo.path;
         if let Some(depth) = opts.deepen {
-            return self.build_pack_shallow(repo_path, want, have, depth, opts);
+            return self.build_pack_shallow(repo, want, have, depth, opts);
         }
 
         let mut args = vec![
@@ -577,7 +719,7 @@ impl FsGitCli {
             args.push(format!("--filter={spec}"));
         }
 
-        let mut child = git_cmd(repo_path)
+        let mut child = git_cmd(repo)
             .args(&args)
             .stdin(Stdio::piped())
             .spawn()
@@ -610,62 +752,6 @@ impl FsGitCli {
         })
     }
 
-    fn ingest_pack_sync(
-        &self,
-        repo: &FsGitCliRepo,
-        staged_pack: &Path,
-    ) -> Result<Option<CliWrittenPack>> {
-        let repo_path = &repo.path;
-        // Check the object count in the pack header.
-        let mut file = std::fs::File::open(staged_pack).context("opening staged pack")?;
-        let mut header = [0u8; 12];
-        let n = file.read(&mut header).context("reading pack header")?;
-        if mizzle_proto::receive::pack_object_count(&header[..n]).unwrap_or(0) == 0 {
-            return Ok(None);
-        }
-        drop(file);
-
-        let pack_dir = repo_path.join("objects").join("pack");
-        std::fs::create_dir_all(&pack_dir)?;
-
-        // git index-pack writes .idx alongside the .pack when given --keep.
-        // We copy the staged pack into the pack dir first, then index it.
-        let output = Command::new("git")
-            .args(["index-pack", "--stdin", &format!("--index-version=2")])
-            .arg("--fix-thin")
-            .current_dir(repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::fs::File::open(staged_pack)?)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .context("running git index-pack")?;
-
-        if !output.status.success() {
-            anyhow::bail!(
-                "git index-pack failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        // git index-pack --stdin writes pack-<hash>.{pack,idx} into
-        // .git/objects/pack and prints "pack\t<hash>\n" to stdout.
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let hash = raw
-            .trim()
-            .split('\t')
-            .last()
-            .context("no hash in index-pack output")?;
-
-        let pack_file = pack_dir.join(format!("pack-{hash}.pack"));
-        let idx_file = pack_dir.join(format!("pack-{hash}.idx"));
-
-        Ok(Some(CliWrittenPack {
-            pack: pack_file,
-            index: idx_file,
-        }))
-    }
-
     fn reachable_excluding_sync(
         &self,
         repo: &FsGitCliRepo,
@@ -689,7 +775,7 @@ impl FsGitCli {
         args.push(format!("--max-count={}", cap + 1));
 
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let stdout = run_git(&repo.path, &arg_refs)
+        let stdout = run_git(repo, &arg_refs)
             .map_err(|e| ReachableError::Other(anyhow::anyhow!("rev-list: {e:#}")))?;
 
         let mut out = Vec::new();
@@ -721,7 +807,7 @@ impl FsGitCli {
             .unwrap_or_else(|| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string());
         let rhs = child_tree.to_hex().to_string();
 
-        let stdout = run_git(&repo.path, &["diff-tree", "-r", "--raw", "-z", &lhs, &rhs])
+        let stdout = run_git(repo, &["diff-tree", "-r", "--raw", "-z", &lhs, &rhs])
             .context("running git diff-tree")?;
 
         let mut entries = Vec::new();
@@ -775,8 +861,7 @@ impl FsGitCli {
     }
 
     fn read_commit_info_sync(&self, repo: &FsGitCliRepo, oid: ObjectId) -> Result<CommitInfo> {
-        let output = Command::new("git")
-            .current_dir(&repo.path)
+        let output = git_cmd(repo)
             .args(["cat-file", "commit", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -798,8 +883,7 @@ impl FsGitCli {
         cap: u64,
     ) -> Result<Option<Vec<u8>>> {
         // Check size first to avoid reading huge blobs into memory.
-        let size_out = Command::new("git")
-            .current_dir(&repo.path)
+        let size_out = git_cmd(repo)
             .args(["cat-file", "-s", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -815,8 +899,7 @@ impl FsGitCli {
             return Ok(None);
         }
 
-        let kind_out = Command::new("git")
-            .current_dir(&repo.path)
+        let kind_out = git_cmd(repo)
             .args(["cat-file", "-t", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -829,8 +912,7 @@ impl FsGitCli {
             return Ok(None);
         }
 
-        let output = Command::new("git")
-            .current_dir(&repo.path)
+        let output = git_cmd(repo)
             .args(["cat-file", "blob", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -849,8 +931,7 @@ impl FsGitCli {
         cap: u64,
     ) -> Result<Option<Vec<u8>>> {
         // Check size first to bound memory.
-        let size_out = Command::new("git")
-            .current_dir(&repo.path)
+        let size_out = git_cmd(repo)
             .args(["cat-file", "-s", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -867,8 +948,7 @@ impl FsGitCli {
         }
 
         // Need the kind to pick the right cat-file mode (commit/tree/blob/tag).
-        let kind_out = Command::new("git")
-            .current_dir(&repo.path)
+        let kind_out = git_cmd(repo)
             .args(["cat-file", "-t", &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -878,8 +958,7 @@ impl FsGitCli {
             _ => return Ok(None),
         };
 
-        let output = Command::new("git")
-            .current_dir(&repo.path)
+        let output = git_cmd(repo)
             .args(["cat-file", kind.as_str(), &oid.to_hex().to_string()])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -906,7 +985,7 @@ impl FsGitCli {
     ///    so git limits the walk and builds the correct pack.
     fn build_pack_shallow(
         &self,
-        repo_path: &PathBuf,
+        repo: &FsGitCliRepo,
         want: &[ObjectId],
         have: &[ObjectId],
         depth: u32,
@@ -928,7 +1007,7 @@ impl FsGitCli {
             rev_args.push(format!("^{}", oid.to_hex()));
         }
 
-        let output = git_cmd(repo_path)
+        let output = git_cmd(repo)
             .args(&rev_args)
             .output()
             .context("spawning git rev-list for shallow")?;
@@ -993,7 +1072,7 @@ impl FsGitCli {
             pack_args.push(format!("--filter={spec}"));
         }
 
-        let mut child = git_cmd(repo_path)
+        let mut child = git_cmd(repo)
             .args(&pack_args)
             .stdin(Stdio::piped())
             .spawn()
@@ -1383,69 +1462,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ingest_pack_and_rollback() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quarantine_lifecycle() {
         let (_dir, bare) = test_bare_repo();
-        let repo = block_on(FsGitCli.open(&bare)).unwrap();
-        let main_oid = block_on(FsGitCli.resolve_ref(&repo, "refs/heads/main"))
-            .unwrap()
-            .unwrap();
-
-        // Build a pack from the existing repo
-        let mut output = block_on(FsGitCli.build_pack(
-            &repo,
-            &[main_oid],
-            &[],
-            &PackOptions {
-                deepen: None,
-                filter: None,
-                thin_pack: false,
-            },
-        ))
-        .unwrap();
-        let mut pack_data = Vec::new();
-        io::Read::read_to_end(&mut output.reader, &mut pack_data).unwrap();
-
-        // Create a fresh bare repo to ingest into
+        let (pack, commit) = crate::backend::quarantine_tests::pack_of_main(&bare).await;
         let target_dir = tempfile::tempdir().unwrap();
         let target = target_dir.path().join("target.git");
-        block_on(FsGitCli.init_repo(&target)).unwrap();
-        let target_repo = block_on(FsGitCli.open(&target)).unwrap();
-
-        // Stage the pack to a temp file
-        let staged = target_dir.path().join("staged.pack");
-        std::fs::write(&staged, &pack_data).unwrap();
-
-        let written = block_on(FsGitCli.ingest_pack(&target_repo, &staged)).unwrap();
-        assert!(written.is_some(), "non-empty pack should return Some");
-        let written = written.unwrap();
-
-        assert!(written.pack.exists(), "pack file should exist");
-        assert!(written.index.exists(), "index file should exist");
-
-        // The objects should now be accessible
-        assert!(block_on(FsGitCli.has_object(&target_repo, &main_oid)).unwrap());
-
-        // Rollback should remove the files
-        block_on(FsGitCli.rollback_ingest(written));
-    }
-
-    #[test]
-    fn ingest_empty_pack_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let bare = dir.path().join("test.git");
-        block_on(FsGitCli.init_repo(&bare)).unwrap();
-        let repo = block_on(FsGitCli.open(&bare)).unwrap();
-
-        let mut pack = Vec::new();
-        pack.extend_from_slice(b"PACK");
-        pack.extend_from_slice(&2u32.to_be_bytes());
-        pack.extend_from_slice(&0u32.to_be_bytes());
-
-        let staged = dir.path().join("empty.pack");
-        std::fs::write(&staged, &pack).unwrap();
-
-        let result = block_on(FsGitCli.ingest_pack(&repo, &staged)).unwrap();
-        assert!(result.is_none(), "empty pack should return None");
+        FsGitCli.init_repo(&target).await.unwrap();
+        crate::backend::quarantine_tests::quarantine_lifecycle(
+            &FsGitCli, &pack, commit, &target, true,
+        )
+        .await;
     }
 }

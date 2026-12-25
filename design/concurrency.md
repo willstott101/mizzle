@@ -43,11 +43,13 @@ mediated entirely by `git` itself plus the kernel's filesystem semantics.
 | `has_object(s)`       | ODB             | —                                           |
 | `build_pack`          | ODB only (refs resolved by caller) | —                       |
 | `compute_push_kind`   | ODB             | —                                           |
-| `ingest_pack`         | ODB             | new `pack-*.pack` + `.idx` in `objects/pack`|
-| `inspect_ingested`    | the new pack    | —                                           |
+| `quarantine_pack`     | ODB (thin-pack bases) | new `objects/tmp_objdir-incoming-*/` holding the pack |
+| `quarantine_view`     | —               | —                                           |
+| `inspect_quarantine`  | the quarantined pack | —                                      |
 | `update_refs`         | refs            | refs (loose files and/or `packed-refs`)     |
+| `promote`             | refs            | renames the pack into `objects/pack`, then refs |
+| `discard`             | —               | deletes the quarantine directory            |
 | `init_repo`           | filesystem      | repo skeleton                               |
-| `rollback_ingest`     | —               | unlinks `pack-*.{pack,idx}`                 |
 
 ## Locking primitives gitoxide gives us
 
@@ -92,13 +94,14 @@ final name; the second writer's atomic rename overwrites identical
 bytes (gix avoids the rename in this case to be friendly to Windows
 mmaps).
 
-mizzle stages each ingestion into a *fresh* `tempfile::tempdir()` and
-then `move_file`s the produced files into `objects/pack`
-(see `FsGitoxide::ingest_pack_sync` in
+mizzle indexes each push into a *fresh* quarantine directory inside
+`objects/` (so the later move is a same-filesystem `rename`) and only
+moves the produced files into `objects/pack` at promotion, after auth
+(see `migrate_pack_dir` in
 [fs_gitoxide.rs](../mizzle/src/backend/fs_gitoxide.rs)).
-The move ordering matters: `.pack` first, then `.idx`.  Pack discovery
-walks `.idx` files, so other readers never see an indexed pack whose
-data file is missing.
+The move ordering matters: `.pack` (and `.rev`) first, then `.idx`.
+Pack discovery walks `.idx` files, so other readers never see an
+indexed pack whose data file is missing.
 
 ### ODB — refresh-on-miss
 
@@ -128,23 +131,23 @@ request opens its own `OdbHandle`, gets refresh-on-miss, and `gix-ref`
 reads see whichever atomic-renamed value is current.  Two fetches do
 not interfere with each other.
 
-**Fetch overlapping with push.**  The fetch's pack-streaming holds
-`prevent_pack_unload`, so a push's ingestion adding a new `.pack` won't
+**Fetch overlapping with push.**  A push's objects stay in its
+quarantine directory until auth passes, so a fetch cannot be served
+objects from a push that is later rejected.  The fetch's pack-streaming
+holds `prevent_pack_unload`, so a promotion adding a new `.pack` won't
 disturb the fetch's existing readers.  The fetch's view of refs is
 captured at the start of the request via `list_refs`, so the client
 receives a consistent advertisement; the negotiated objects are
 guaranteed to exist because `prevent_pack_unload` is in force during
 streaming.
 
-**Pack ingestion overlapping with another fetch.**  The pack/idx pair
-is installed atomically via `rename(2)`.  Other readers either see
-neither or both; they never read a half-installed pack.
+**Promotion overlapping with another fetch.**  The pack/idx pair is
+installed via `rename(2)`, idx last.  Other readers either see neither
+or both; they never read a half-installed pack.
 
-**Pack rollback overlapping with another fetch.**  On Linux/POSIX,
-`unlink(2)`-ing a mapped file leaves the mapping valid until the last
-fd/mmap closes.  An in-flight fetch that has already opened the rolled-back
-pack will continue to read from it.  On Windows this would fail — see
-[Pack rollback on Windows](#pack-rollback-on-windows) below.
+**Discard overlapping with another fetch.**  A discarded quarantine was
+never visible outside its own push, so deleting it cannot affect any
+other request.
 
 **Two pushes that touch disjoint refs.**  Each push locks its own
 `<refname>.lock`.  `gix-ref` honours these per-ref locks even though
@@ -159,7 +162,8 @@ backend.
 
 The [`StorageBackend::update_refs`](../mizzle/src/backend/mod.rs)
 contract requires an all-or-nothing transaction with compare-and-swap
-against each update's `old_oid`.
+against each update's `old_oid`.  `promote` applies the same rules, in
+the same transaction that makes the pushed objects permanent.
 
 `FsGitoxide::update_refs` builds one `gix_ref` transaction with a
 `RefEdit` per update and commits it as a unit.  Each edit's `expected`
@@ -171,27 +175,50 @@ value is derived from the protocol:
 | update | `MustExistAndMatch(old_oid)` |
 | delete (`new_oid` null) | `MustExistAndMatch(old_oid)` |
 
+(`gix-ref` lets `MustNotExist` pass when the ref already holds exactly
+the new value; git's `update-ref create` refuses.  Both leave the ref
+correct, so the parity tests don't distinguish them.)
+
 Locks are acquired with `Fail::Immediately`, so a push that races
 another push holding the same ref lock fails rather than waiting.
+
+`gix-ref` (0.64) evaluates `expected` against a value it read *before*
+taking the ref's lock, so two pushes from the same `old_oid` can both
+pass it if one commits between the other's read and lock.  mizzle
+re-reads every ref after `prepare` (all locks held) and aborts on a
+mismatch; `concurrent_pushes_only_one_wins_gitoxide` caught this as an
+intermittent double win.
 `FsGitCli::update_refs` gets the same behaviour by piping all
 `update <ref> <new> <old>` lines into one `git update-ref --stdin`
-invocation, which git treats as a single transaction; it serves as the
-behavioural oracle.  `stale_oid_rejected` and `multi_ref_atomicity` in
-`tests/backend_parity.rs` pin both properties.
+transaction; it serves as the behavioural oracle.  `stale_oid_rejected`
+and `multi_ref_atomicity` in `tests/backend_parity.rs` pin both
+properties.
+
+`promote` on the filesystem backends runs in three steps:
+
+1. **prepare** the ref transaction: lock every ref and check its old
+   value (`gix-ref` `prepare`, or `update-ref --stdin` `start` …
+   `prepare`).
+2. **move** the quarantined pack into `objects/pack`.
+3. **commit** the ref transaction.
+
+A stale push therefore fails at step 1, before its objects reach the
+live store.  If the move fails, the transaction is aborted and no ref
+moves.  The one window left is a crash between steps 2 and 3, which
+leaves an unreferenced pack in `objects/pack` — harmless, and what
+`git gc` reclaims.
 
 `compute_push_kind` walks the full ancestry of `new_oid` looking for
 `old_oid` (there is no walk cap), so a legitimate deep fast-forward is
 never misclassified as a force-push.  Note that the classification is
 computed against the *client's* `old_oid`; it is the CAS check in
-`update_refs` that guarantees the ref still holds that value when the
-update lands.
+`promote` / `update_refs` that guarantees the ref still holds that
+value when the update lands.
 
-**Error surface.**  A CAS or lock failure is returned from
-`update_refs` as an error.  The protocol layer currently logs it and
-aborts the report-status response rather than emitting per-ref
-`ng <ref> stale info` lines, so the client sees a failed push without a
-ref-specific reason.  The ingested pack is not rolled back in this path
-— it stays in `objects/pack` as unreferenced data until GC.
+**Error surface.**  A CAS or lock failure fails the whole push: the
+client gets `ng <ref> failed to update refs: <reason>` for every ref,
+no ref moves, the quarantine is discarded, and `post_receive` does not
+run.
 
 ## Remaining gaps
 
@@ -224,27 +251,13 @@ non-empty directory; mizzle treats that as success when `HEAD` exists.
 `git init --bare` on an existing repo is harmless, so this is a latent
 issue rather than an active one.
 
-### Pack rollback on Windows
+### Abandoned quarantine directories
 
-`rollback_ingest` `unlink`s the idx and then the pack file.  The order
-matters: removing the idx first means a concurrent reader that rescans
-`objects/pack/*.idx` will stop seeing the pack before its data file
-disappears.
-
-On POSIX this is safe even if a concurrent fetch has either file
-mapped.  On Windows, `DeleteFile` fails on a file that's open — and a
-fetch holding `prevent_pack_unload` keeps both the pack and the idx
-mapped for the duration of its streaming.  If/when mizzle is targeted
-at Windows hosting, rollback needs to either defer until in-flight
-fetches complete or use `MOVEFILE_DELAY_UNTIL_REBOOT`-style staging.
-
-### Pack-name collision under concurrent ingest of identical content
-
-Two pushes carrying the same set of objects produce the same
-`pack-<hash>.{pack,idx}` filenames.  `ingest_pack` skips the move when
-the destination already exists (identical content, by construction) and
-records that it does not own the file, so a later `rollback_ingest`
-never unlinks a pack another push installed.
+A quarantine directory is deleted when the push finishes, whatever the
+outcome.  A server crash mid-push leaves a `tmp_objdir-incoming-*`
+directory in `objects/`; it is never read by other requests, and git's
+own `gc` removes such directories (it uses the same name for its
+receive-pack quarantine).
 
 ## SQL and KV backends
 
@@ -253,11 +266,22 @@ from `gix-lock`:
 
 - **`SqlBackend`** applies every update inside one sqlx transaction;
   each update is a conditional `UPDATE`/`DELETE` (or `INSERT` for a
-  create) and a zero `rows_affected` aborts the whole batch.
+  create) and a zero `rows_affected` aborts the whole batch.  A pushed
+  pack is decoded into the `quarantine_objects` / `quarantine_parents`
+  staging tables; only a quarantine view (used for auth) reads them.
+  `promote` runs the ref updates, copies the staged rows into the live
+  tables and deletes them, all in one transaction.  `discard` deletes
+  the staged rows.  Rows left by a crash are identifiable by their
+  `quarantines.created_at` and invisible to every other request.
 - **`KvBackend`** (TiKV) runs `update_refs` in a single pessimistic
   transaction that reads each ref, validates `old_oid`, and writes or
-  clears the keys before committing.
-
-Neither backend rolls back ingested objects on auth failure
-(`rollback_ingest` is a no-op): orphan objects without a ref pointing at
-them are harmless, matching unreferenced packs on the filesystem.
+  clears the keys before committing.  A pushed pack's objects are
+  written straight to their final keys alongside a `pending` marker;
+  `promote` is the ref transaction plus deleting the marker.  TiKV has
+  no cheap rename, so staging elsewhere would mean writing every pushed
+  byte twice.  The cost: `discard` removes only the marker, leaving the
+  objects as unreferenced orphans until a garbage collector exists, and
+  a client that already knows an orphan's id can fetch it.  That GC
+  must not delete unreferenced objects while a `pending` marker for the
+  repository is live: an in-flight push's objects are unreferenced too,
+  and may share keys with orphans from an earlier rejected push.

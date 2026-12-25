@@ -154,7 +154,7 @@ pub fn bare_empty_repo() -> Result<TempRepo> {
 /// Returns a bare repo whose HEAD commit contains a single large text file (~12 KB).
 /// Use this to test thin-pack pushes: cloning and then pushing a modified version of
 /// the large file causes git to emit a REF_DELTA against the existing server-side blob,
-/// exercising the thin-pack resolver in `ingest_pack_sync`.
+/// exercising the thin-pack resolver used by `quarantine_pack`.
 pub fn temprepo_with_large_file() -> Result<TempRepo> {
     let dir = tempdir()?;
     let repo = TempRepo { dir };
@@ -573,6 +573,26 @@ where
     B: StorageBackend<RepoId = PathBuf> + Clone + Send + Sync + 'static,
     F: Fn(Box<str>) -> A + Send + Sync + 'static,
 {
+    axum_access_server_with_limits(
+        bare_repo_path,
+        backend,
+        mizzle::serve::ProtocolLimits::default(),
+        make_access,
+    )
+}
+
+/// [`axum_access_server_with_backend`] with explicit [`ProtocolLimits`].
+pub fn axum_access_server_with_limits<A, B, F>(
+    bare_repo_path: PathBuf,
+    backend: B,
+    limits: mizzle::serve::ProtocolLimits,
+    make_access: F,
+) -> ServerHandle
+where
+    A: RepoAccess<RepoId = PathBuf> + Send + Sync + 'static,
+    B: StorageBackend<RepoId = PathBuf> + Clone + Send + Sync + 'static,
+    F: Fn(Box<str>) -> A + Send + Sync + 'static,
+{
     init_logging();
 
     let state = Arc::new((
@@ -586,7 +606,6 @@ where
             let state = Arc::clone(&state);
             async move {
                 let access = state.2(state.0.as_str().into());
-                let limits = mizzle::serve::ProtocolLimits::default();
                 mizzle::servers::axum::serve_with_backends(
                     access,
                     state.1.clone(),
@@ -628,6 +647,50 @@ where
 // SQL backend test helpers
 // ---------------------------------------------------------------------------
 
+/// A full pack of everything reachable from the refs of the bare repo at
+/// `bare_path`, plus ref updates that create those refs.
+#[cfg(any(feature = "sql", feature = "tikv"))]
+async fn mirror_pack_and_refs(
+    bare_path: &FsPath,
+) -> (Vec<u8>, Vec<mizzle_proto::receive::RefUpdate>) {
+    use mizzle::backend::fs_gitoxide::FsGitoxide;
+    use mizzle::backend::PackOptions;
+
+    let fs = FsGitoxide;
+    let fs_repo = fs.open(&bare_path.to_path_buf()).await.unwrap();
+    let refs_snap = fs.list_refs(&fs_repo).await.unwrap();
+    let ref_updates: Vec<mizzle_proto::receive::RefUpdate> = refs_snap
+        .refs
+        .iter()
+        .filter(|r| r.name.starts_with("refs/"))
+        .map(|r| mizzle_proto::receive::RefUpdate {
+            old_oid: gix_hash::ObjectId::null(gix_hash::Kind::Sha1),
+            new_oid: r.oid,
+            refname: r.name.clone(),
+        })
+        .collect();
+    let wants: Vec<_> = ref_updates.iter().map(|u| u.new_oid).collect();
+    if wants.is_empty() {
+        return (Vec::new(), ref_updates);
+    }
+    let mut output = fs
+        .build_pack(
+            &fs_repo,
+            &wants,
+            &[],
+            &PackOptions {
+                deepen: None,
+                filter: None,
+                thin_pack: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut pack = Vec::new();
+    std::io::Read::read_to_end(&mut output.reader, &mut pack).unwrap();
+    (pack, ref_updates)
+}
+
 /// Create a [`SqlBackend`] backed by an in-memory SQLite database, pre-populated
 /// with the refs and objects from a filesystem bare repo at `bare_path`.
 ///
@@ -635,8 +698,6 @@ where
 /// (already indexed by `git push --mirror`) and ingests them into SQL.
 #[cfg(feature = "sql")]
 pub fn sql_backend_from_fs(bare_path: &FsPath) -> mizzle::backend::sql::SqlBackend {
-    use mizzle::backend::fs_gitoxide::FsGitoxide;
-
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let pool = sqlx::SqlitePool::connect(":memory:").await.unwrap();
@@ -649,36 +710,14 @@ pub fn sql_backend_from_fs(bare_path: &FsPath) -> mizzle::backend::sql::SqlBacke
         sql.init_repo(&bare_path.to_path_buf()).await.unwrap();
         let sql_repo = sql.open(&bare_path.to_path_buf()).await.unwrap();
 
-        // Ingest all existing pack files from the bare repo.
-        // The temprepo was created by `git push --mirror`, so there's at
-        // least one .pack + .idx pair in objects/pack/.
-        let pack_dir = bare_path.join("objects").join("pack");
-        if pack_dir.exists() {
-            for entry in std::fs::read_dir(&pack_dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.extension().and_then(|e| e.to_str()) == Some("pack") {
-                    sql.ingest_pack(&sql_repo, &path).await.unwrap();
-                }
-            }
-        }
-
-        // Mirror refs from FS into SQL.
-        let fs = FsGitoxide;
-        let fs_repo = fs.open(&bare_path.to_path_buf()).await.unwrap();
-        let refs_snap = fs.list_refs(&fs_repo).await.unwrap();
-
-        let ref_updates: Vec<mizzle_proto::receive::RefUpdate> = refs_snap
-            .refs
-            .iter()
-            .filter(|r| r.name.starts_with("refs/"))
-            .map(|r| mizzle_proto::receive::RefUpdate {
-                old_oid: gix_hash::ObjectId::null(gix_hash::Kind::Sha1),
-                new_oid: r.oid,
-                refname: r.name.clone(),
-            })
-            .collect();
-        if !ref_updates.is_empty() {
-            sql.update_refs(&sql_repo, &ref_updates).await.unwrap();
+        // Copy every object and ref with one full pack, through the same
+        // quarantine-and-promote path a push takes.  (Reading the fixture's
+        // `objects/pack` directly would miss loose objects.)
+        let (pack, updates) = mirror_pack_and_refs(bare_path).await;
+        if let Some(q) = sql.quarantine_pack(&sql_repo, &pack[..]).await.unwrap() {
+            sql.promote(&sql_repo, q, &updates).await.unwrap();
+        } else if !updates.is_empty() {
+            sql.update_refs(&sql_repo, &updates).await.unwrap();
         }
 
         sql
@@ -705,8 +744,6 @@ pub fn kv_backend_from_fs(
     rt: &tokio::runtime::Runtime,
     bare_path: &FsPath,
 ) -> Option<(mizzle::backend::kv::KvBackend, TempDir)> {
-    use mizzle::backend::fs_gitoxide::FsGitoxide;
-
     let pd_addr = std::env::var("MIZZLE_TIKV_PD_ADDR").ok()?;
     let cache_dir = tempdir().unwrap();
     let cache_path = cache_dir.path().to_path_buf();
@@ -718,32 +755,14 @@ pub fn kv_backend_from_fs(
         kv.init_repo(&bare_path.to_path_buf()).await.unwrap();
         let kv_repo = kv.open(&bare_path.to_path_buf()).await.unwrap();
 
-        let pack_dir = bare_path.join("objects").join("pack");
-        if pack_dir.exists() {
-            for entry in std::fs::read_dir(&pack_dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.extension().and_then(|e| e.to_str()) == Some("pack") {
-                    kv.ingest_pack(&kv_repo, &path).await.unwrap();
-                }
-            }
-        }
-
-        let fs = FsGitoxide;
-        let fs_repo = fs.open(&bare_path.to_path_buf()).await.unwrap();
-        let refs_snap = fs.list_refs(&fs_repo).await.unwrap();
-
-        let ref_updates: Vec<mizzle_proto::receive::RefUpdate> = refs_snap
-            .refs
-            .iter()
-            .filter(|r| r.name.starts_with("refs/"))
-            .map(|r| mizzle_proto::receive::RefUpdate {
-                old_oid: gix_hash::ObjectId::null(gix_hash::Kind::Sha1),
-                new_oid: r.oid,
-                refname: r.name.clone(),
-            })
-            .collect();
-        if !ref_updates.is_empty() {
-            kv.update_refs(&kv_repo, &ref_updates).await.unwrap();
+        // Copy every object and ref with one full pack, through the same
+        // quarantine-and-promote path a push takes.  (Reading the fixture's
+        // `objects/pack` directly would miss loose objects.)
+        let (pack, updates) = mirror_pack_and_refs(bare_path).await;
+        if let Some(q) = kv.quarantine_pack(&kv_repo, &pack[..]).await.unwrap() {
+            kv.promote(&kv_repo, q, &updates).await.unwrap();
+        } else if !updates.is_empty() {
+            kv.update_refs(&kv_repo, &updates).await.unwrap();
         }
 
         kv

@@ -16,6 +16,12 @@ pub struct ProtocolLimits {
     pub max_want_refs: usize,
     /// Maximum `ref-prefix` lines in a list-refs request.
     pub max_ref_prefixes: usize,
+    /// Maximum size in bytes of the pack data accepted on a single push.
+    /// The push is rejected once the stream exceeds this, before auth runs
+    /// and without storing anything.  `None` (the default) means no limit:
+    /// over HTTP the forge's request body limit still applies, but over SSH
+    /// nothing else bounds the upload.
+    pub max_pack_bytes: Option<u64>,
 }
 
 impl Default for ProtocolLimits {
@@ -26,6 +32,7 @@ impl Default for ProtocolLimits {
             max_haves: 100_000,
             max_want_refs: 10_000,
             max_ref_prefixes: 1_000,
+            max_pack_bytes: None,
         }
     }
 }

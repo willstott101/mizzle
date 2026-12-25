@@ -88,7 +88,18 @@ pub(super) async fn update_refs_owned(
     }
 
     let mut tx = pool.begin().await.context("beginning ref transaction")?;
+    apply_ref_updates(&mut tx, repo_db_id, updates).await?;
+    tx.commit().await.context("committing ref transaction")?;
+    Ok(())
+}
 
+/// Apply ref updates with CAS semantics inside the caller's transaction.
+/// Returns an error on the first stale ref; the caller must then roll back.
+pub(super) async fn apply_ref_updates(
+    tx: &mut sqlx::SqliteConnection,
+    repo_db_id: i64,
+    updates: &[(ObjectId, ObjectId, String)],
+) -> Result<()> {
     for (old_oid, new_oid, refname) in updates {
         if new_oid.is_null() {
             // Delete: ref must exist and match old_oid (CAS).
@@ -129,7 +140,5 @@ pub(super) async fn update_refs_owned(
             }
         }
     }
-
-    tx.commit().await.context("committing ref transaction")?;
     Ok(())
 }

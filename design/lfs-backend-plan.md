@@ -48,7 +48,7 @@ own lifecycle.
 This is exactly the "Objects" access pattern
 [distributed-backends.md](distributed-backends.md) already isolates:
 
-> **Objects** (`read_object_raw`, `has_object(s)`, `ingest_pack`):
+> **Objects** (`read_object_raw`, `has_object(s)`, `quarantine_pack`):
 > immutable, content-addressed — any CAS or blob store works.
 
 LFS is that pattern with none of the ref/graph/pack machinery.  Folding

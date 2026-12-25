@@ -3,7 +3,7 @@
 The thin storage trait has two distinct access patterns worth separating
 when targeting distributed systems:
 
-- **Objects** (`read_object_raw`, `has_object(s)`, `ingest_pack`):
+- **Objects** (`read_object_raw`, `has_object(s)`, `quarantine_pack`):
   immutable, content-addressed — any CAS or blob store works.
 
 The SQL backend (SQLite) and a TiKV backend now exist — see

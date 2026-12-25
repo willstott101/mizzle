@@ -34,23 +34,75 @@ pub struct FsGitoxideRepo {
     repo: gix::ThreadSafeRepository,
 }
 
-/// Pack and index files written by [`FsGitoxide::ingest_pack`].
+/// A pushed pack held outside the live object store until auth passes.
 ///
-/// If auth is denied after ingestion, pass this to
-/// [`FsGitoxide::rollback_ingest`] to remove the files.
-pub struct FsWrittenPack {
+/// The pack is indexed into a temporary object directory inside the
+/// repository's `objects/` (same filesystem, so promotion is a rename).  Its
+/// `info/alternates` points at the live object store, which is how
+/// [`quarantine_view`](StorageBackend::quarantine_view) sees both.  The
+/// directory is deleted when this value is dropped; a crash leaves a
+/// `tmp_objdir-incoming-*` directory, the same name git uses for its own
+/// quarantine, which `git gc` cleans up.
+pub struct FsQuarantine {
+    dir: tempfile::TempDir,
     pack: PathBuf,
-    index: PathBuf,
-    /// Whether *this* ingest moved the pack file into place.
-    /// False when a concurrent ingest of identical content already installed it.
-    pack_owned: bool,
-    index_owned: bool,
+}
+
+/// Name prefix for quarantine directories inside `objects/`.
+pub(crate) const QUARANTINE_PREFIX: &str = "tmp_objdir-incoming-";
+
+/// Create an empty quarantine object directory inside `objects_dir`, with
+/// `pack/` and an `info/alternates` file pointing back at `objects_dir`.
+pub(crate) fn create_quarantine_dir(objects_dir: &Path) -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix(QUARANTINE_PREFIX)
+        .tempdir_in(objects_dir)
+        .context("creating quarantine directory")?;
+    std::fs::create_dir(dir.path().join("pack")).context("creating quarantine pack dir")?;
+    std::fs::create_dir(dir.path().join("info")).context("creating quarantine info dir")?;
+    let live = objects_dir
+        .canonicalize()
+        .context("resolving live objects dir")?;
+    std::fs::write(
+        dir.path().join("info").join("alternates"),
+        format!("{}\n", live.display()),
+    )
+    .context("writing quarantine alternates")?;
+    Ok(dir)
+}
+
+/// Move the pack files in `src_pack_dir` into `dst_pack_dir`, `.idx` files last
+/// so readers (which discover packs by their index) never see an index
+/// without its pack.  Files that already exist at the destination are
+/// skipped: pack names embed their content hash, so the bytes are identical.
+pub(crate) fn migrate_pack_dir(src_pack_dir: &Path, dst_pack_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst_pack_dir)?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(src_pack_dir)
+        .context("reading quarantine pack dir")?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
+    files.sort_by_key(|p| p.extension().is_some_and(|e| e == "idx"));
+    for src in files {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        // gitoxide writes a `.keep` marker next to new packs; keeping it
+        // would exempt the pack from future repacks.
+        if src.extension().is_some_and(|e| e == "keep") {
+            continue;
+        }
+        let dst = dst_pack_dir.join(name);
+        if !dst.exists() {
+            move_file(&src, &dst).with_context(|| format!("moving {}", src.display()))?;
+        }
+    }
+    Ok(())
 }
 
 impl StorageBackend for FsGitoxide {
     type RepoId = PathBuf;
     type Repo = FsGitoxideRepo;
-    type IngestedPack = FsWrittenPack;
+    type Quarantine = FsQuarantine;
 
     fn open(
         &self,
@@ -135,20 +187,48 @@ impl StorageBackend for FsGitoxide {
         async move { result }
     }
 
-    fn ingest_pack(
+    fn quarantine_pack<R>(
         &self,
         repo: &FsGitoxideRepo,
-        staged_pack: &Path,
-    ) -> impl std::future::Future<Output = Result<Option<FsWrittenPack>>> + Send {
-        let result = self.ingest_pack_sync(repo, staged_pack);
+        pack: R,
+    ) -> impl std::future::Future<Output = Result<Option<FsQuarantine>>> + Send
+    where
+        R: futures_lite::AsyncRead + Unpin + Send,
+    {
+        let live = repo.repo.clone();
+        async move {
+            let dir = create_quarantine_dir(live.objects_dir())?;
+            let Some(staged) = crate::receive::stage_pack(pack, Some(dir.path())).await? else {
+                return Ok(None);
+            };
+            tokio::task::spawn_blocking(move || {
+                let thin_bases = live.to_thread_local().objects;
+                let written = super::pack_file::index_pack(
+                    staged.path(),
+                    &dir.path().join("pack"),
+                    thin_bases,
+                )?;
+                Ok(written.map(|pack| FsQuarantine { dir, pack }))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("quarantine task panicked: {e}"))?
+        }
+    }
+
+    fn quarantine_view(
+        &self,
+        repo: &FsGitoxideRepo,
+        quarantine: &FsQuarantine,
+    ) -> impl std::future::Future<Output = Result<FsGitoxideRepo>> + Send {
+        let result = quarantine_view_sync(repo, quarantine);
         async move { result }
     }
 
-    fn inspect_ingested(
+    fn inspect_quarantine(
         &self,
-        pack: &FsWrittenPack,
+        quarantine: &FsQuarantine,
     ) -> impl std::future::Future<Output = Result<PackMetadata>> + Send {
-        let pack_path = pack.pack.clone();
+        let pack_path = quarantine.pack.clone();
         async move {
             tokio::task::spawn_blocking(move || crate::inspect::inspect_pack(&pack_path))
                 .await
@@ -156,17 +236,25 @@ impl StorageBackend for FsGitoxide {
         }
     }
 
-    fn rollback_ingest(&self, pack: FsWrittenPack) -> impl std::future::Future<Output = ()> + Send {
+    fn promote(
+        &self,
+        repo: &FsGitoxideRepo,
+        quarantine: FsQuarantine,
+        updates: &[RefUpdate],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        // Lock the refs and check their old values first, then move the pack
+        // in, then commit: a stale push never lets its objects into the store.
+        let pack_dir = repo.repo.objects_dir().join("pack");
+        let result = self.with_ref_transaction(repo, updates, || {
+            migrate_pack_dir(&quarantine.dir.path().join("pack"), &pack_dir)
+        });
+        drop(quarantine);
+        async move { result }
+    }
+
+    fn discard(&self, quarantine: FsQuarantine) -> impl std::future::Future<Output = ()> + Send {
         async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                if pack.index_owned {
-                    let _ = std::fs::remove_file(&pack.index);
-                }
-                if pack.pack_owned {
-                    let _ = std::fs::remove_file(&pack.pack);
-                }
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || drop(quarantine)).await;
         }
     }
 
@@ -298,6 +386,18 @@ impl FsGitoxide {
     }
 
     fn update_refs_sync(&self, repo: &FsGitoxideRepo, updates: &[RefUpdate]) -> Result<()> {
+        self.with_ref_transaction(repo, updates, || Ok(()))
+    }
+
+    /// Apply `updates` as one CAS transaction, running `between` after every
+    /// ref is locked and its old value checked but before anything is
+    /// written.  If `between` fails, the locks are released and no ref moves.
+    fn with_ref_transaction(
+        &self,
+        repo: &FsGitoxideRepo,
+        updates: &[RefUpdate],
+        between: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         use gix_ref::{
             transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog},
             Target,
@@ -379,7 +479,7 @@ impl FsGitoxide {
                 }
             }
         };
-        local
+        let prepared = local
             .refs
             .transaction()
             .prepare(
@@ -387,7 +487,35 @@ impl FsGitoxide {
                 gix_lock::acquire::Fail::Immediately,
                 gix_lock::acquire::Fail::Immediately,
             )
-            .context("preparing ref transaction")?
+            .context("preparing ref transaction")?;
+
+        // gix-ref reads each ref's current value *before* taking its lock,
+        // so a concurrent push can commit in between and both pass the
+        // `expected` check.  Re-check now that every lock is held; no other
+        // writer can change these refs until `prepared` is committed or
+        // dropped (dropping releases the locks).
+        for u in updates {
+            let current = local
+                .refs
+                .try_find(u.refname.as_str())
+                .with_context(|| format!("re-reading {}", u.refname))?
+                .and_then(|r| r.target.try_id().map(ToOwned::to_owned));
+            let expected = (!u.old_oid.is_null()).then_some(u.old_oid);
+            // A create of a ref that already holds exactly the new value is
+            // allowed, matching gix-ref's `MustNotExist` rule.
+            let create_noop = expected.is_none() && current == Some(u.new_oid);
+            if current != expected && !create_noop {
+                anyhow::bail!(
+                    "stale info for ref {}: expected {}, found {}",
+                    u.refname,
+                    expected.map_or("no ref".to_string(), |o| o.to_string()),
+                    current.map_or("no ref".to_string(), |o| o.to_string()),
+                );
+            }
+        }
+
+        between()?;
+        prepared
             .commit(Some(committer))
             .context("committing ref transaction")?;
 
@@ -505,88 +633,6 @@ impl FsGitoxide {
             shallow: pack_objects.shallow,
             progress: Some(progress_rx),
         })
-    }
-
-    fn ingest_pack_sync(
-        &self,
-        repo: &FsGitoxideRepo,
-        staged_pack: &Path,
-    ) -> Result<Option<FsWrittenPack>> {
-        use std::io::{Read, Seek};
-
-        let mut file = std::fs::File::open(staged_pack).context("opening staged pack")?;
-
-        // Read the header to check the object count.
-        let mut header = [0u8; 12];
-        let n = file.read(&mut header).context("reading pack header")?;
-        if mizzle_proto::receive::pack_object_count(&header[..n]).unwrap_or(0) == 0 {
-            return Ok(None);
-        }
-        file.seek(io::SeekFrom::Start(0))
-            .context("seeking staged pack to start")?;
-
-        let local = repo.repo.to_thread_local();
-        let pack_dir = local.path().join("objects").join("pack");
-        std::fs::create_dir_all(&pack_dir)?;
-
-        let temp_dir = tempfile::Builder::new()
-            .prefix("mizzle_")
-            .tempdir()
-            .context("creating temp dir for pack")?;
-
-        let mut progress = gix_features::progress::Discard;
-        let interrupt = AtomicBool::new(false);
-
-        gix_pack::Bundle::write_to_directory(
-            &mut io::BufReader::new(file),
-            Some(temp_dir.path()),
-            &mut progress,
-            &interrupt,
-            Some(Box::new(local.objects.clone())),
-            Default::default(),
-        )
-        .context("indexing received pack")?;
-
-        // Locate the .pack and .idx files written into the temp dir.
-        let mut pack_src = None;
-        let mut idx_src = None;
-        for entry in std::fs::read_dir(temp_dir.path()).context("reading temp dir")? {
-            let path = entry?.path();
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("pack") => pack_src = Some(path),
-                Some("idx") => idx_src = Some(path),
-                _ => {}
-            }
-        }
-        let pack_src = pack_src.context("no .pack file written")?;
-        let idx_src = idx_src.context("no .idx file written")?;
-
-        let pack_dst = pack_dir.join(pack_src.file_name().unwrap());
-        let idx_dst = pack_dir.join(idx_src.file_name().unwrap());
-
-        // Pack filenames embed the content hash, so if the destination already
-        // exists it contains identical bytes.  Skip the move and leave
-        // ownership with whoever installed it first; rollback must not unlink
-        // a pack we didn't install.
-        let pack_owned = if pack_dst.exists() {
-            false
-        } else {
-            move_file(&pack_src, &pack_dst).context("moving pack file")?;
-            true
-        };
-        let index_owned = if idx_dst.exists() {
-            false
-        } else {
-            move_file(&idx_src, &idx_dst).context("moving index file")?;
-            true
-        };
-
-        Ok(Some(FsWrittenPack {
-            pack: pack_dst,
-            index: idx_dst,
-            pack_owned,
-            index_owned,
-        }))
     }
 
     fn reachable_excluding_sync(
@@ -913,6 +959,28 @@ impl io::Write for &ChunkBuffer {
 }
 
 /// Move a file, falling back to copy+delete for cross-filesystem moves.
+/// See [`StorageBackend::quarantine_view`]: the live repository with its
+/// object store swapped for one rooted at the quarantine directory, whose
+/// alternates file chains back to the live objects.
+fn quarantine_view_sync(
+    repo: &FsGitoxideRepo,
+    quarantine: &FsQuarantine,
+) -> Result<FsGitoxideRepo> {
+    let mut view = repo.repo.clone();
+    let object_hash = view.to_thread_local().object_hash();
+    let store = gix::odb::Store::at_opts(
+        quarantine.dir.path().to_path_buf(),
+        &mut std::iter::empty(),
+        gix::odb::store::init::Options {
+            object_hash,
+            ..Default::default()
+        },
+    )
+    .context("opening quarantine object store")?;
+    view.objects = gix_features::threading::OwnShared::new(store);
+    Ok(FsGitoxideRepo { repo: view })
+}
+
 fn move_file(src: &Path, dst: &Path) -> Result<()> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
@@ -1628,79 +1696,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ingest_pack_and_rollback() {
-        use futures_lite::future::block_on;
-
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quarantine_lifecycle() {
         let (_dir, bare) = test_bare_repo();
-        let repo = block_on(FsGitoxide.open(&bare)).unwrap();
-        let main_oid = block_on(FsGitoxide.resolve_ref(&repo, "refs/heads/main"))
-            .unwrap()
-            .unwrap();
-
-        // Build a pack from the existing repo
-        let mut output = block_on(FsGitoxide.build_pack(
-            &repo,
-            &[main_oid],
-            &[],
-            &PackOptions {
-                deepen: None,
-                filter: None,
-                thin_pack: false,
-            },
-        ))
-        .unwrap();
-        let mut pack_data = Vec::new();
-        io::Read::read_to_end(&mut output.reader, &mut pack_data).unwrap();
-
-        // Create a fresh bare repo to ingest into
+        let (pack, commit) = crate::backend::quarantine_tests::pack_of_main(&bare).await;
         let target_dir = tempfile::tempdir().unwrap();
         let target = target_dir.path().join("target.git");
-        block_on(FsGitoxide.init_repo(&target)).unwrap();
-        let target_repo = block_on(FsGitoxide.open(&target)).unwrap();
-
-        // Stage the pack to a temp file
-        let staged = target_dir.path().join("staged.pack");
-        std::fs::write(&staged, &pack_data).unwrap();
-
-        let written = block_on(FsGitoxide.ingest_pack(&target_repo, &staged)).unwrap();
-        assert!(written.is_some(), "non-empty pack should return Some");
-        let written = written.unwrap();
-
-        // The pack and index files should exist
-        assert!(written.pack.exists(), "pack file should exist");
-        assert!(written.index.exists(), "index file should exist");
-
-        // The objects should now be accessible
-        assert!(block_on(FsGitoxide.has_object(&target_repo, &main_oid)).unwrap());
-
-        // Rollback should remove the files
-        block_on(FsGitoxide.rollback_ingest(written));
-        // After rollback we can't guarantee object lookup fails (gitoxide may
-        // cache), but the files themselves should be gone.
-    }
-
-    #[test]
-    fn ingest_empty_pack_returns_none() {
-        use futures_lite::future::block_on;
-
-        let dir = tempfile::tempdir().unwrap();
-        let bare = dir.path().join("test.git");
-        block_on(FsGitoxide.init_repo(&bare)).unwrap();
-        let repo = block_on(FsGitoxide.open(&bare)).unwrap();
-
-        // Create a pack header with 0 objects.  We only need the first 12 bytes
-        // to be valid for the object-count check — ingest_pack returns None
-        // before attempting to index.
-        let mut pack = Vec::new();
-        pack.extend_from_slice(b"PACK");
-        pack.extend_from_slice(&2u32.to_be_bytes()); // version
-        pack.extend_from_slice(&0u32.to_be_bytes()); // 0 objects
-
-        let staged = dir.path().join("empty.pack");
-        std::fs::write(&staged, &pack).unwrap();
-
-        let result = block_on(FsGitoxide.ingest_pack(&repo, &staged)).unwrap();
-        assert!(result.is_none(), "empty pack should return None");
+        FsGitoxide.init_repo(&target).await.unwrap();
+        crate::backend::quarantine_tests::quarantine_lifecycle(
+            &FsGitoxide,
+            &pack,
+            commit,
+            &target,
+            true,
+        )
+        .await;
     }
 }
